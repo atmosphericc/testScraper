@@ -225,7 +225,126 @@ async def _advance(tab, present_check, label) -> bool:
                 log("LOGIN", f"{label} advanced via {method}")
                 return True
     log("LOGIN", f"{label} did NOT advance")
+    await _stall_probe(tab, label)
     return False
+
+
+# FX-1210-ALLMEMBER: what is the page after a failed step? Pure classifier (offline-testable).
+# 'needs_code' = a verification-code / device-challenge prompt (no TOTP secret is stored for any
+# account, so a typed login can never pass it: do not retry), 'px_wall' = HUMAN/PerimeterX
+# Press & Hold (a retry only deepens it, C-1018-32), 'stall' = anything else that did not advance.
+_LAST_FAIL_KIND = ""
+_FAIL_KIND: dict = {}      # acct -> needs_code | px_wall (single-account exit codes 4 / 5)
+_CODE_RX = None
+_PX_RX = None
+
+
+def _classify_info(info) -> str:
+    """'needs_code' | 'px_wall' | 'stall' from the dict _stall_probe reads. Never raises."""
+    global _CODE_RX, _PX_RX
+    try:
+        import re as _re
+        if _CODE_RX is None:
+            _CODE_RX = _re.compile(
+                r"verification code|enter (?:the|your) (?:\d-digit |six-digit )?code|(?:we|target) (?:sent|texted|emailed)[^.]{0,40}code|"
+                r"security code|one-time (?:pass)?code|confirm (?:it'?s|it is) you|verify (?:it'?s|it is) you|"
+                r"enter the code", _re.I)
+            _PX_RX = _re.compile(r"press\s*(?:&|and)\s*hold|human verification|verify you are (?:a )?human|"
+                                 r"confirm you are (?:a )?human", _re.I)
+        if not isinstance(info, dict):
+            return "stall"
+        blob = " ".join(str(info.get(k) or "") for k in ("text", "alerts", "headings", "title"))
+        if info.get("px") or _PX_RX.search(blob):
+            return "px_wall"
+        if info.get("otp") or _CODE_RX.search(blob):
+            return "needs_code"
+    except Exception:
+        pass
+    return "stall"
+
+
+def _classify_on() -> bool:
+    return os.environ.get("TARGET_LOGIN_CLASSIFY", "0").strip() == "1"
+
+
+def _max_attempts() -> int:
+    """RELOGIN_MAX_ATTEMPTS: typed attempts per account per run (default 3, the proven count)."""
+    try:
+        return max(1, min(3, int(str(os.environ.get("RELOGIN_MAX_ATTEMPTS", "3")).strip() or "3")))
+    except Exception:
+        return 3
+
+
+_EMAIL_RX = None
+
+
+def _scrub(v):
+    """Mask anything email-shaped (via _mask) in a str / list of str for the stall log. Never raises."""
+    global _EMAIL_RX
+    try:
+        import re as _re
+        if _EMAIL_RX is None:
+            _EMAIL_RX = _re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+        if isinstance(v, (list, tuple)):
+            return [_scrub(x) for x in v]
+        if v is None or isinstance(v, (bool, int, float)):
+            return v
+        return _EMAIL_RX.sub(lambda m: _mask(m.group(0)), str(v))
+    except Exception:
+        return "?"
+
+
+def _url_origin_path(u) -> str:
+    """scheme://host/path only: never the query string or fragment (FX-1018's rule). Never raises."""
+    try:
+        from urllib.parse import urlsplit
+        s = urlsplit(str(u or ""))
+        return f"{s.scheme}://{s.netloc}{s.path}"[:200] if s.netloc else (s.path[:200] or "?")
+    except Exception:
+        return "?"
+
+
+async def _stall_probe(tab, label) -> None:
+    """2026-11-19: what is Target showing when a step does not advance? Until now a stall
+    logged only 'did NOT advance' (business failed 3/3 on 11-06 with no recorded page).
+    Read-only: URL, title, alert/error copy, a short text excerpt, PX markers, and one
+    screenshot under logs/screenshots/login_stall_*.png. Never raises."""
+    try:
+        import datetime as _dt, os as _os, re as _re
+        # D8: bounded (a hung CDP evaluate must not park the login) and every logged string is scrubbed
+        info = await asyncio.wait_for(tab.evaluate(r"""(() => {
+          const q = (s) => Array.from(document.querySelectorAll(s)).map(e => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean);
+          const txt = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim();
+          return {
+            url: String(location.href || ''), title: String(document.title || ''),
+            alerts: q('[role="alert"], [aria-live], [data-test*="error" i], [class*="error" i], [id*="error" i]').slice(0, 6),
+            headings: q('h1, h2').slice(0, 6),
+            inputs: Array.from(document.querySelectorAll('input')).map(i => (i.type || '') + ':' + (i.name || i.id || '')).slice(0, 10),
+            buttons: q('button').slice(0, 8),
+            px: !!document.querySelector('#px-captcha, [id^="px-captcha"], [class*="px-captcha"]'),
+            otp: !!document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="verification" i]'),
+            text: txt.slice(0, 700)
+          };
+        })()"""), timeout=5)
+        if isinstance(info, dict):
+            global _LAST_FAIL_KIND
+            _LAST_FAIL_KIND = _classify_info(info)
+            if _classify_on():
+                log("LOGIN", f"FAILKIND {label}={_LAST_FAIL_KIND}")
+            log("STALL", f"{label}: url={_url_origin_path(info.get('url'))!r} title={_scrub(info.get('title'))!r} px={info.get('px')}")
+            log("STALL", f"{label}: alerts={_scrub(info.get('alerts'))} headings={_scrub(info.get('headings'))}")
+            log("STALL", f"{label}: inputs={_scrub(info.get('inputs'))} buttons={_scrub(info.get('buttons'))}")
+            log("STALL", f"{label}: text={_scrub(info.get('text'))!r}")
+        try:
+            _os.makedirs('logs/screenshots', exist_ok=True)
+            safe = _re.sub(r'[^A-Za-z0-9_-]', '_', str(label))[:40]
+            path = f"logs/screenshots/login_stall_{safe}_{_dt.datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
+            await asyncio.wait_for(tab.save_screenshot(path), timeout=10)
+            log("STALL", f"{label}: screenshot -> {path}")
+        except Exception as e:
+            log("STALL", f"{label}: screenshot failed ({type(e).__name__}: {e})")
+    except Exception as e:
+        log("STALL", f"{label}: probe failed ({type(e).__name__}: {e})")
 
 
 async def _kmsi_state(tab) -> str:
@@ -299,6 +418,8 @@ async def reveal_password(tab) -> bool:
 
 
 async def login(tab, email, password) -> bool:
+    global _LAST_FAIL_KIND
+    _LAST_FAIL_KIND = ""
     log("LOGIN", "navigating to username-request sign-in...")
     await tab.get("https://www.target.com/login?client_id=ecom-web-1.0.0"
                   "&ui_namespace=ui-default&actions=create_session_request_username")
@@ -343,6 +464,22 @@ async def login(tab, email, password) -> bool:
         return bool(await _find_input(tab, ('input[type="password"]',), timeout=1))
     await _advance(tab, _password_present, "password")
     await asyncio.sleep(4)
+    if _classify_on():
+        # FX-1210-ALLMEMBER: read the page BEFORE the /account navigation wipes a code prompt.
+        # Read-only; only a code / PX page is recorded (and only used when the login then fails).
+        try:
+            _post = await tab.evaluate(
+                "(()=>({text:((document.body&&document.body.innerText)||'').replace(/\\s+/g,' ').slice(0,700),"
+                "title:String(document.title||''),"
+                "px:!!document.querySelector('#px-captcha,[id^=\"px-captcha\"],[class*=\"px-captcha\"]'),"
+                "otp:!!document.querySelector('input[autocomplete=\"one-time-code\"],input[name*=\"otp\" i],input[id*=\"otp\" i]')}))()")
+            _k = _classify_info(_post)
+            if _k in ("needs_code", "px_wall"):
+                _LAST_FAIL_KIND = _k
+                log("LOGIN", f"FAILKIND post-password={_k}")
+                await _stall_probe(tab, f"post-password-{_k}")   # state + one screenshot for the operator
+        except Exception as _e:
+            log("LOGIN", f"post-password classify skipped ({type(_e).__name__})")
     return await _on_account_page_loggedin(tab)
 
 
@@ -351,6 +488,29 @@ def _mask(email: str) -> str:
         nm, dom = email.split('@', 1)
         return nm[:3] + '***@' + dom
     return (email[:3] + '***') if email else '(none)'
+
+
+def _note_dead(acc_id: str) -> None:
+    """FX-1210-ALLMEMBER: the refresh-only pass found this account's LIVE /account check failed. Record it
+    (state/all_member_dead.json {acct: epoch}; `all_members.py --phase dead` reads and clears it) and print a
+    machine-readable line. Never raises."""
+    try:
+        import json
+        path = ROOT / "state" / "all_member_dead.json"
+        d = {}
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+            d = d if isinstance(d, dict) else {}
+        except Exception:
+            d = {}
+        d[str(acc_id)] = time.time()
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(d), encoding="utf-8")
+        os.replace(tmp, path)
+        log("ALLMEMBER_DEAD", f"{acc_id}: live /account check failed in the refresh-only pass")
+    except Exception as e:
+        print(f"[ALLMEMBER_DEAD] {acc_id}: could not record ({e})", flush=True)
 
 
 async def relogin_account(acc: dict, force: bool = False, manual: bool = False) -> bool:
@@ -497,19 +657,36 @@ async def relogin_account(acc: dict, force: bool = False, manual: bool = False) 
             log("RESULT", f"{acc_id}: already logged in ✅ (cookies refreshed, {len(cookies)} cookies, auth={auth}){_guest}")
             return True
 
+        if os.environ.get("RELOGIN_NO_TYPED_LOGIN", "0") == "1" and not force:
+            # FX-1210-ALLMEMBER: with the gate armed, tools/ops/all_members.py owns every typed login
+            # (hand-login env, capped per 6 h); this validate-first pass only refreshes living sessions.
+            log("RESULT", f"{acc_id}: NOT logged in ❌ (typed login skipped: the ALLMEMBER gate owns repairs)")
+            _note_dead(acc_id)
+            return False
+
         # Retry the whole sign-out + login up to 3× — attempts are independent and
         # CDP form-submit on Target's React login is intermittently a no-op, so a
         # couple of retries take per-attempt reliability to near-certain.
         ok = False
-        for attempt in range(1, 4):
+        _n_max = _max_attempts()
+        for attempt in range(1, _n_max + 1):
             log("ACCOUNT", f"{acc_id}: attempt {attempt}/3")
             await full_signout(tab)
             ok = await login(tab, acc["username"], acc["password"])
             if ok:
                 break
+            if _classify_on() and _LAST_FAIL_KIND in ("needs_code", "px_wall"):
+                # FX-1210-ALLMEMBER: a code prompt cannot be typed past and a PX wall deepens on retry.
+                _FAIL_KIND[acc_id] = _LAST_FAIL_KIND
+                log("ACCOUNT", f"{acc_id}: {_LAST_FAIL_KIND} -- NOT retrying")
+                break
+            if attempt >= _n_max:
+                break
             log("ACCOUNT", f"{acc_id}: attempt {attempt} did not log in — retrying")
             await asyncio.sleep(2)
         log("RESULT", f"{acc_id}: {'LOGGED IN ✅' if ok else 'NOT logged in ❌ (after 3 attempts)'}")
+        if not ok and (attempt != 3 or acc_id in _FAIL_KIND):
+            log("RESULT", f"{acc_id}: FX-1210 actual typed attempts={attempt} kind={_FAIL_KIND.get(acc_id, 'stall')}")
         if ok:
             cookies = await _export_cookies(tab)
             _write_session(ROOT / acc["session_path"], cookies, identity)
@@ -626,6 +803,10 @@ async def main():
         print(f"  {aid:12s}: {'✅ logged in + saved' if ok else '❌ FAILED'}")
     n_ok = sum(1 for v in results.values() if v)
     print(f"  {n_ok}/{len(results)} accounts logged in.")
+    if "all" not in ids and len(results) == 1 and n_ok == 0 and _FAIL_KIND:
+        # FX-1210-ALLMEMBER: distinct codes for an EXPLICIT single-account call (the wrapper gate), never
+        # for `relogin_one.py all` that happens to have one enabled account (the wrapper ignores its rc).
+        return {"needs_code": 4, "px_wall": 5}.get(next(iter(_FAIL_KIND.values())), 1)
     return 0 if n_ok == len(results) else 1
 
 

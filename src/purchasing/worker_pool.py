@@ -410,6 +410,16 @@ class WorkerPool:
                 pool = cls.from_accounts_file()
                 print(f"[WORKER_POOL] sized from {ACCOUNTS_CONFIG.name}: "
                       f"{pool.size} account(s) -> {[c.account_id for c in pool._configs]}")
+                # FX-1210-ALLMEMBER: one line with every enabled account's member verdict, from the saved
+                # jars (+ boot-skip list) only -- no network, no Chrome. boot_check reads it (row all_members).
+                # (Printed here, not in app.py: tests/test_sigint_attrib_1019 pins app.py's boot body.)
+                if (os.environ.get("TARGET_ALLMEMBER_BOOT_LINE", "0") == "1"
+                        and os.environ.get("TARGET_START_ALL_MEMBERS", "0") in ("warn", "require")):
+                    try:
+                        from tools.ops.all_members import boot_line as _am_boot_line
+                        print(_am_boot_line(), flush=True)
+                    except Exception as _am_err:
+                        print(f"[ALLMEMBER_BOOT] unavailable ({type(_am_err).__name__})", flush=True)
                 return pool
         except Exception as e:
             print(f"[WORKER_POOL] [WARN] {ACCOUNTS_CONFIG.name} unusable ({e}); "

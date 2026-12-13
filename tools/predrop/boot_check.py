@@ -253,6 +253,7 @@ def analyze_log(text: str, boot_ts: float, now: float, tcins, accounts, armed: d
     harvest_armed = set()   # accounts with a [HARVEST/<acct>] loop started: line
     harvest_px_walls = 0    # count of MISS-PROBE px=yes ... hits=px_container lines
     sentinel = {}
+    allmember = None        # (members, total, 'acct=verdict ...', line, t) from [ALLMEMBER_BOOT]
     first_sight = {}
     vpc = []
     visibility = None
@@ -320,6 +321,10 @@ def analyze_log(text: str, boot_ts: float, now: float, tcins, accounts, armed: d
         m = re.search(r"\[SENTINEL\] W\d+/([^:\s]+): logged_in=(True|False) \((OK|FAILED|GUEST|NO_TOKEN)\)", raw)
         if m:
             sentinel[m.group(1)] = (m.group(3), no, t)
+        # FX-1210-ALLMEMBER: app.py's one-line boot verdict for every enabled account (jars + skip list)
+        m = re.search(r"\[ALLMEMBER_BOOT\] members=(\d+)/(\d+)((?: [^\s=]+=[^\s=]+)*)", raw)
+        if m:
+            allmember = (int(m.group(1)), int(m.group(2)), m.group(3).strip(), no, t)
         m = re.search(r"\[HARVEST/([^\]]+)\] SELFTEST verdict: probes=(\d+) replayed=(\d+) accepted=\[([^\]]*)\] rejected=\[([^\]]*)\]", raw)
         if m and m.group(1) not in selftest:
             selftest[m.group(1)] = (m.group(4), m.group(5), no, t)
@@ -438,6 +443,19 @@ def analyze_log(text: str, boot_ts: float, now: float, tcins, accounts, armed: d
         add("stall", "FAIL", f"STALL_WATCHDOG: {stall[0]}", stall[1], stall[2])
     for s in boot_skip:
         add("boot_skip", "WARN", f"[BOOT_SKIP] skipping {s} -- that account is out of this fleet", None)
+
+    # FX-1210-ALLMEMBER all_members: WARN, never FAIL. A guest account is not fixable by a restart (the
+    # repair is a capped typed login, 6 h per account), and ensure_armed evening restarts a RED boot: a FAIL
+    # here would bounce the bot at 23:15 and 01:30 for an account that needs a verification code. The
+    # other accounts still buy (same reasoning as the member:<acct> rows). Absent line (flag off / older
+    # run) = no row: nothing was measured.
+    if allmember is not None:
+        nm, nt, detail, no_, t_ = allmember
+        if nt and nm >= nt:
+            add("all_members", "OK", f"{nm}/{nt} accounts are members at boot ({detail})", no_, t_)
+        else:
+            add("all_members", "WARN", f"only {nm}/{nt} accounts are members at boot ({detail}) -- the rest start "
+                f"signed out; fix: relogin_one.py <acct> --manual --force with the bot stopped", no_, t_)
 
     # write-auth / harvest per account
     for a in (accounts or []):
@@ -632,25 +650,42 @@ def verdict(rows) -> str:
     return "GREEN"
 
 
-_PRELAUNCH = re.compile(r"sign-out|account login|drop-readiness|launch #\d+ app\.py")
+# FX-1210-ALLMEMBER: the pre-launch member gate's own lines (the bat's "ALLMEMBER gate: ..." echoes, and
+# all_members.py's "[ALLMEMBER] ..." lines written via --runlog, which carry NO fractional seconds)
+# are pre-launch activity too, else a --follow during the gate judged the previous run (RED).
+_PRELAUNCH = re.compile(r"sign-out|account login|drop-readiness|launch #\d+ app\.py|ALLMEMBER")
+
+
+def _wrapper_last(root: Path):
+    """(epoch, rest-of-line) of the newest wrapper line when it is a PRE-LAUNCH step, else None.
+    cmd pads the hour of %time% with a SPACE before 10:00 (`[Sat 11/28/2026  8:35:55.02]`), so the hour is
+    `[ \\d]\\d`, not `\\d{2}` (12-10 verifier: every 00:00-09:59 line was silently skipped)."""
+    try:
+        text = (root / "logs" / "bot_restart_wrapper.log").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    last, last_rest = None, ""
+    for m in re.finditer(r"^\[\w{3} (\d{2})/(\d{2})/(\d{4}) {1,2}([ \d]\d):(\d{2}):(\d{2})(?:\.\d+)?\](.*)$", text, re.M):
+        try:
+            mo, d, y, hh, mm, ss = (int(x) for x in m.groups()[:6])
+            last, last_rest = datetime(y, mo, d, hh, mm, ss).timestamp(), m.group(7)
+        except (ValueError, OSError, OverflowError):    # garbage / pre-1970 date: unparsable line
+            continue
+    return (last, last_rest) if (last is not None and _PRELAUNCH.search(last_rest or "")) else None
 
 
 def wrapper_last_ts(root: Path):
     """Epoch of the newest wrapper line when that line is a PRE-LAUNCH step (sign-out,
     account login, readiness, 'launch #N app.py') -- i.e. a launch in progress; None
     otherwise (no log, or the last line is an exit: a stopped bot stays RED)."""
-    try:
-        text = (root / "logs" / "bot_restart_wrapper.log").read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    last, last_rest = None, ""
-    for m in re.finditer(r"^\[\w{3} (\d{2})/(\d{2})/(\d{4}) (\d{2}):(\d{2}):(\d{2})\.\d+\](.*)$", text, re.M):
-        try:
-            mo, d, y, hh, mm, ss = (int(x) for x in m.groups()[:6])
-            last, last_rest = datetime(y, mo, d, hh, mm, ss).timestamp(), m.group(7)
-        except ValueError:
-            continue
-    return last if (last is not None and _PRELAUNCH.search(last_rest or "")) else None
+    r = _wrapper_last(root)
+    return r[0] if r else None
+
+
+# a gate login can be silent up to its 600 s timeout + kill slack, so the newest gate line may be ~615 s old
+# while the gate is perfectly healthy: PENDING holds 720 s for a gate line, 600 s for every other line
+PENDING_S = 600
+PENDING_GATE_S = 720
 
 
 def run_once(root: Path, log, now, check_port: bool = True) -> dict:
@@ -667,8 +702,10 @@ def run_once(root: Path, log, now, check_port: bool = True) -> dict:
     # still the PREVIOUS run -- judging it said RED ("dashboard down") for a healthy
     # boot. A wrapper line well after that log's boot = a new launch in progress.
     if not explicit:
-        w_last = wrapper_last_ts(root)
-        if w_last is not None and w_last > boot + 90 and now - w_last < 600:
+        _wl = _wrapper_last(root)
+        w_last = _wl[0] if _wl else None
+        w_lim = PENDING_GATE_S if (_wl and "ALLMEMBER" in _wl[1]) else PENDING_S
+        if w_last is not None and w_last > boot + 90 and now - w_last < w_lim:
             return {"verdict": "PENDING", "log": str(log), "age_s": 0,
                     "rows": [{"id": "new_launch", "status": "PENDING",
                               "detail": f"the wrapper started a new launch at "

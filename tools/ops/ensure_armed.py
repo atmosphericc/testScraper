@@ -130,6 +130,36 @@ def save_json(p: Path, data) -> None:
         pass
 
 
+_GATE_OWNED_KEYS = ("all_member_px_wall", "all_member_needs_code", "all_member_attempts")
+
+
+def save_state_preserving(state: dict) -> None:
+    """FX-1210-ALLMEMBER: the non-strict whole-file save of state/ensure_armed.json must not erase keys this
+    process never loaded (all_members.py keeps `all_member_attempts` / `all_member_needs_code` there, and may
+    have written them since this process read the file). Disk keys absent from `state` are kept; per-account
+    stamp maps merge to the newest value; `state` otherwise wins (the pre-existing behaviour)."""
+    try:
+        cur = load_json(STATE, {})
+        merged = dict(cur) if isinstance(cur, dict) else {}
+        for k, v in (state or {}).items():
+            if k in _GATE_OWNED_KEYS and k in merged:
+                continue        # written only by all_members.py: the DISK value is always newer than a snapshot
+            old = merged.get(k)
+            if isinstance(v, dict) and isinstance(old, dict) and k in ("last_forced_login",):
+                m = dict(old)
+                for a, t in v.items():
+                    try:
+                        m[a] = max(float(t or 0), float(old.get(a) or 0))
+                    except (TypeError, ValueError):
+                        m[a] = t
+                merged[k] = m
+            else:
+                merged[k] = v
+        save_json(STATE, merged)
+    except Exception:
+        save_json(STATE, state)
+
+
 def load_state_strict(p: Path) -> tuple:
     """(data, ok). A missing file is ok ({}); a file that exists but cannot be read / parsed / is not a
     JSON object is NOT ok (locked, corrupt, a directory ...). The rate cap fails CLOSED on not-ok."""
@@ -158,6 +188,101 @@ def save_json_strict(p: Path, data) -> bool:
         return True
     except Exception:
         return False
+
+
+# -- FX-1210-ALLMEMBER PX hold (owned HERE; tools/ops/all_members.py imports it, nothing is duplicated) --------
+PX_KEY = "all_member_px_wall"            # state/ensure_armed.json {acct: epoch} written by the gate
+HOLD_FILE = "all_member_hold.json"       # state/ fallback marker {"px_wall": {...}, "needs_code": {...}} (no lock)
+PX_HOLD_DEFAULT_S = 1800.0
+PX_RECORD_WINDOW_S = 6 * 3600.0
+
+
+def px_hold_s() -> float:
+    """TARGET_ALLMEMBER_PX_HOLD_S (default 1800, clamped 0-21600): after a PX wall on ANY account no account is
+    typed a login for this long (same home IP). 0 = no hold."""
+    try:
+        v = float(str(os.environ.get("TARGET_ALLMEMBER_PX_HOLD_S", PX_HOLD_DEFAULT_S)).strip())
+    except Exception:
+        v = PX_HOLD_DEFAULT_S
+    return min(21600.0, max(0.0, v))
+
+
+def hold_path() -> Path:
+    return STATE.with_name(HOLD_FILE)
+
+
+def read_hold_file(kind: str) -> dict:
+    """{acct: epoch} for kind ('px_wall' | 'needs_code') from the fallback marker; {} on any problem."""
+    try:
+        d = json.loads(hold_path().read_text(encoding="utf-8"))
+        m = d.get(kind) if isinstance(d, dict) else None
+        out = {}
+        for k, v in (m.items() if isinstance(m, dict) else ()):
+            try:
+                out[str(k)] = float(v)
+            except (TypeError, ValueError):
+                continue
+        return out
+    except Exception:
+        return {}
+
+
+def write_hold_file(kind: str, acct: str, ts: float) -> bool:
+    """Atomic, lock-free fallback record for a PX / needs_code mark the state file would not take."""
+    try:
+        p = hold_path()
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            d = {}
+        if not isinstance(d, dict):
+            d = {}
+        m = d.get(kind)
+        m = m if isinstance(m, dict) else {}
+        m[acct] = ts
+        d[kind] = m
+        return save_json_strict(p, d)
+    except Exception:
+        return False
+
+
+def px_records(state, mem: dict | None = None) -> dict:
+    """{acct: newest px_wall epoch} from the state key, the fallback marker and this pass's memory."""
+    recs = {}
+    src = state.get(PX_KEY) if isinstance(state, dict) and isinstance(state.get(PX_KEY), dict) else {}
+    for part in (src, read_hold_file("px_wall"), mem or {}):
+        for a, ts in part.items():
+            try:
+                recs[a] = max(recs.get(a, 0.0), float(ts))
+            except (TypeError, ValueError):
+                continue
+    return recs
+
+
+def px_hold(state, now: float, hold_s: float | None = None, mem: dict | None = None):
+    """(acct, age_s) of the newest px_wall record younger than hold_s (default px_hold_s()), else None."""
+    hold_s = px_hold_s() if hold_s is None else hold_s
+    best = None
+    for a, ts in px_records(state, mem).items():
+        age = now - ts
+        if hold_s > 0 and age < hold_s and (best is None or age < best[1]):
+            best = (a, age)
+    return best
+
+
+def px_block(state, acct: str, now: float):
+    """Log text when a forced login for acct must NOT be typed (a PX record), else None.
+    Any account walled < px_hold_s() ago holds all; the walled account itself is held for 6 h."""
+    try:
+        h = px_hold(state, now)
+        if h:
+            return f"PX wall on {h[0]} {h[1]:.0f}s ago -- hold, not typing a login"
+        ts = px_records(state).get(acct)
+        if ts and now - ts < PX_RECORD_WINDOW_S:
+            return f"PX wall on {acct} {now - ts:.0f}s ago -- hold, not typing a login (walled account, 6 h)"
+    except Exception:
+        pass
+    return None
 
 
 def _stamps(d) -> dict:
@@ -577,6 +702,36 @@ def newest_run_log(after: float = 0.0):
     return max(logs, key=lambda p: p.stat().st_mtime) if logs else None
 
 
+def wait_for_run_log(t_start: float, sleep=None, clock=None, base_s: float = 600.0,
+                     hard_s: float = 1800.0, poll_s: float = 15.0):
+    """Newest run log opened after t_start, or None. Waits base_s; past that it keeps waiting ONLY while the
+    wrapper log's newest line is a pre-launch step newer than t_start (boot_check.wrapper_last_ts: sign-out,
+    the FX-1210 member gate, account login, readiness -- the gate can legitimately hold app.py ~24 min), and
+    never past hard_s in total. No wrapper activity = the old 10 min behaviour."""
+    try:
+        from tools.predrop.boot_check import wrapper_last_ts
+    except Exception:
+        wrapper_last_ts = None
+    i = 0
+    while True:
+        lg = newest_run_log(after=t_start - 5)
+        if lg:
+            return lg
+        # elapsed = the larger of the wall clock and the polls made (bounded even when sleep is stubbed)
+        waited = max((clock or time.time)() - t_start, i * poll_s)
+        i += 1
+        if waited >= hard_s:
+            return None
+        if waited >= base_s:
+            try:
+                w = wrapper_last_ts(ROOT) if wrapper_last_ts else None
+            except Exception:
+                w = None
+            if w is None or w < t_start - 5:
+                return None
+        (sleep or time.sleep)(poll_s)
+
+
 def boot_verdict(run, log_path, follow: bool = False, deadline: int = 720) -> str:
     cmd = [python_exe(), "tools/predrop/boot_check.py", "--json", "--log", str(log_path)]
     if follow:
@@ -643,6 +798,11 @@ def _force_logins_legacy(run, need: list, state: dict, gap_h: float, dry: bool, 
     res = {}
     last = state.setdefault("last_forced_login", {})
     for acct, path, why in need:
+        blk = px_block(load_json(STATE, {}), acct, now)
+        if blk:
+            res[acct] = f"skipped: {blk}"
+            log(f"[LOGIN] {acct}: {blk}")
+            continue
         prev = float(last.get(acct) or 0)
         if now - prev < gap_h * 3600:
             res[acct] = f"skipped: forced login {((now - prev) / 3600):.1f} h ago (< {gap_h:g} h)"
@@ -654,7 +814,7 @@ def _force_logins_legacy(run, need: list, state: dict, gap_h: float, dry: bool, 
             continue
         log(f"[LOGIN] {acct}: {why} -- scripted forced login (home IP, engine UA)")
         last[acct] = now
-        save_json(STATE, state)
+        save_state_preserving(state)
         rc, out = run([python_exe(), "relogin_one.py", acct, "--force"], env_extra=LOGIN_ENV, timeout=600)
         ok, after = jar_state(path)
         if why.startswith("profile guest per"):
@@ -686,6 +846,11 @@ def force_logins(run, need: list, state: dict, gap_h: float, dry: bool, now: flo
         if not ok:
             res[acct] = "skipped: state unreadable"
             log(f"[LOGIN] {acct}: skipped, state unreadable ({why})")
+            continue
+        blk = px_block(cur, acct, now)
+        if blk:
+            res[acct] = f"skipped: {blk}"
+            log(f"[LOGIN] {acct}: {blk}")
             continue
         prev, src = effective_prev(acct, [last, _stamps(cur)], now, gap_h)
         if now - prev < gap_h * 3600:
@@ -822,7 +987,7 @@ def evening(args, run=default_run, now=None) -> int:
         result["logins"] = force_logins(run, need, state, args.login_gap_h, False,
                                        (now + max(0.0, time.time() - t0)) if strict else now)
         if not strict:
-            save_json(STATE, state)      # flag off: the pre-1019 whole-file save
+            save_state_preserving(state)      # flag off: the pre-1019 whole-file save, minus erasing unknown keys
     t_start = time.time()
     rc, out = run([python_exe(), "tools/ops/bot_ctl.py", "start"], timeout=180)
     log(f"[START] bot_ctl start rc={rc}")
@@ -830,14 +995,9 @@ def evening(args, run=default_run, now=None) -> int:
         result["action"] = "start-failed"
         save_json(LAST, result)
         return 1
-    lg = None
-    for _ in range(40):                      # the run log opens after the wrapper's ~45 s login pass
-        lg = newest_run_log(after=t_start - 5)
-        if lg:
-            break
-        time.sleep(15)
+    lg = wait_for_run_log(t_start)
     if not lg:
-        log("[BOOT] no new run log within 10 min -- RED")
+        log("[BOOT] no new run log within the wait -- RED")
         result.update(action="started", verdict="RED (no run log)")
         save_json(LAST, result)
         return 1

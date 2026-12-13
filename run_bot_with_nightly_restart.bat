@@ -1097,6 +1097,27 @@ REM cap now matches the TTL. Readout: [HARVEST] "bank STALE at shot time" should
 REM nearly vanish and REPLAY lines should show ages above 100 s; if pass rates
 REM fall at those ages, put this back to 100.
 set TARGET_HARVEST_MAX_REPLAY_AGE_S=300
+REM 2026-11-20 FX-1120-STALE (operator goal "gate 1 and 2 is the issue, fix it"). A second,
+REM STALE tier of the bank: sets that leave the fresh tier (TTL, replay cap, capacity) are
+REM kept until they are STALE_TIER_S old (from mint), at most STALE_TIER_N per account, and
+REM ride a shot ONLY when the fresh tier has nothing. That shot would otherwise go page_signed,
+REM which reaches the cart service 1 in 284 on the home line and has 0 carts ever, so the
+REM downside is bounded to the same keyless 401 (claims-verifier: no 403 ever, the two 431s
+REM and two 503s were fresh sets, sizes not ages). 11-06 was the case: ~470 sets minted
+REM 02:00-04:59, PX wall at 04:34, bank empty within 300 s, then 258 admitted shots
+REM 05:00-07:59 all page_signed, 0 carts. Whether Shape accepts a set older than 300 s is
+REM UNMEASURED on Target (no set older than 299 s was ever replayed; inside the cap there is
+REM no decay by age). Refract says 10-15 min with 10 as their safe maximum; another bot
+REM says hours. So this is a PRE-REGISTERED EXPERIMENT, armed LONG so the readout covers
+REM the whole age curve and an 11-06-shaped night: 4 h, 60 sets (= the last ~40 min of
+REM minting). Fresh sets always win; the harvest refill logic reads the fresh tier only; a
+REM Chrome relaunch flushes both tiers. READOUT: q.py cred_wall2 gains a banked_stale row
+REM (REPLAY line carries tier=stale); q.py cred_stale_age bins it by set age. KEEP if
+REM banked_stale reaches the cart service clearly above page_signed (~0.4 pct) at n>=20;
+REM KILL (=0) if it matches page_signed or draws any 403 / 431 / 503 / PX escalation.
+REM Kill: TARGET_HARVEST_STALE_TIER_S=0 (exact prior bank).
+set TARGET_HARVEST_STALE_TIER_S=14400
+set TARGET_HARVEST_STALE_TIER_N=60
 set TARGET_HARVEST_PREFER_SHIPPING=1
 set TARGET_ATC_BYTEMATCH=1
 REM ===========================================================================
@@ -1837,6 +1858,81 @@ echo === signing personal Chrome out of Target  --  !date! !time! ===
 "%PYTHON%" chrome_target_signout.py
 echo [!date! !time!] chrome target sign-out done code=!ERRORLEVEL! >> "%RUNLOG%"
 
+REM ENSURE_ARMED_PROFILE_SIGNALS (2026-10-19, C-1018-20/22, guestprof v2 verified): the exit-87
+REM branch below (and the scheduled ensure-armed tasks, via the USER environment set with setx)
+REM treat a fresh relogin 'GUEST (sut=G)' label or a boot-probe failure as 'this PROFILE needs its
+REM ONE scripted forced login' (at most 1 per account per 6 h, fail-closed stamp, voided by a newer
+REM success). Both the task and this wrapper must see the same value. Kill: set it to 0 here
+REM AND reg delete HKCU\Environment /v ENSURE_ARMED_PROFILE_SIGNALS /f.
+REM 2026-12-10 (FX-1210-ALLMEMBER D7): MOVED up here from inside :loop. The pre-loop member gate below
+REM (all_members.py classify -> ensure_armed.profile_signals_on) runs BEFORE :loop, so while the line sat
+REM after app.py the first gate call saw only the inherited USER environment. Same value, still ONE line.
+set ENSURE_ARMED_PROFILE_SIGNALS=1
+
+REM ---------------------------------------------------------------------------
+REM  FX-1210-ALLMEMBER (2026-12-10, operator: "whenever the bot starts, all 3 accounts should be
+REM  usable, not just 1 or 2" / "everything automated"). Built + ARMED 2026-12-10.
+REM  WHY: the pre-loop `relogin_one.py all` below is validate-first: it loads /account, and a GUEST
+REM  session passes that test ("already logged in", 7 of 19 passes since 11-01 were flagged GUEST),
+REM  its exit code is only logged, and app.py launched regardless -> a start with 1 or 2 usable
+REM  accounts, and exit 87 loops (11-24, 11-28, 11-29). state\ensure_armed.disable also made the
+REM  exit-87 repair (ensure_armed --mode exit87) a no-op on a hand-started wrapper.
+REM  WHAT (tools\ops\all_members.py, reuses ensure_armed.jar_state / LOGIN_ENV, no token rules copied):
+REM  before app.py, and in the exit-87 branch, every enabled account that is NOT a member (guest jar,
+REM  expired login-session, live boot-skip entry) gets the SCRIPTED forced login in the hand-login env,
+REM  at most TARGET_ALLMEMBER_MAX_ATTEMPTS per start and TARGET_ALLMEMBER_CAP_PER_6H per account per
+REM  6 h (ensure_armed's last_forced_login stamp counts), RELOGIN_MAX_ATTEMPTS=1 per call, a jar
+REM  snapshot restored if an attempt leaves it unreadable. A code prompt (needs_code) or a PX wall
+REM  (px_wall) is detected, logged once and never retried. The old `relogin_one.py all` then runs
+REM  refresh-only (RELOGIN_NO_TYPED_LOGIN=1): living sessions re-harvest, nobody gets a second,
+REM  default-env typed login. Summary line: grep "[ALLMEMBER] members=" in logs\relogin.log and here.
+REM  MODES (TARGET_START_ALL_MEMBERS): warn = repair, then launch with whatever is a member, never
+REM  block (ARMED: the 23:15 auto-arm must not end a night with zero accounts running because one
+REM  needs a code). require = repair, then DO NOT launch until every enabled account is a member,
+REM  re-classifying the jars every TARGET_ALLMEMBER_REQUIRE_WAIT_S (no typed login), for at most
+REM  TARGET_ALLMEMBER_REQUIRE_MAX_WAITS checks, then launches anyway. Operator's option only: edit the
+REM  line below to =require. A hand login (relogin_one.py ACCT --manual --force) releases it.
+REM  KILL: TARGET_START_ALL_MEMBERS=0 (this wrapper runs the same commands in the same order as the
+REM  pre-12-10 pass: relogin_one.py all / ensure_armed --mode exit87; the extra gate variables below and the
+REM  moved ENSURE_ARMED_PROFILE_SIGNALS line stay set but nothing reads them, and RELOGIN_NO_TYPED_LOGIN is
+REM  cleared). NOT byte for byte.
+REM  TARGET_ALLMEMBER_CLEAR_SKIP=1: a boot-skip entry is dropped when its account is VERIFIED a member
+REM  by a successful login here (the jar alone never clears it: it stays member-shaped on a guest
+REM  profile). TARGET_ALLMEMBER_BOOT_LINE=1: app.py prints [ALLMEMBER_BOOT] (boot_check row all_members).
+REM  TARGET_LOGIN_CLASSIFY is passed to relogin_one by all_members.py itself.
+REM ---------------------------------------------------------------------------
+set TARGET_START_ALL_MEMBERS=warn
+set TARGET_ALLMEMBER_MAX_ATTEMPTS=2
+set TARGET_ALLMEMBER_CAP_PER_6H=2
+set TARGET_ALLMEMBER_RETRY_DELAY_S=120
+REM  TARGET_ALLMEMBER_BUDGET_S=720 (2026-12-10 verifier follow-up): gate time per wrapper START, shared by its
+REM  phases (start or exit87, then dead; the dead phase spends only what the gate has left, state\all_member_budget.json,
+REM  refresh-pass time not counted). Unbudgeted worst case was 3 accounts x 2 attempts x 600 s + delays, about an
+REM  hour. Past the budget no NEW login starts, the unrepaired accounts are logged, rc 20, and the launch goes
+REM  ahead in warn mode. TRUE worst case from the gate's first line to app.py: 720 s budget + up to 60 s overrun
+REM  (the last login's timeout is max(60, remaining)) + 10 s process-tree kill + the refresh-only
+REM  `relogin_one.py all` pass (<= 600 s) + ~15 s state-lock waits = about 1405 s, 23-24 min (NOT 720 s), on top of
+REM  the ~1 min sign-out / readiness steps. ensure_armed's wait for the new run log follows it (<= 30 min).
+REM  The "up to 60 s overrun" is NOT the whole overrun: the verifier MEASURED a worst start + dead gate time of
+REM  793 s with budget 720 = the 60 s timeout floor + 10 s kill + 8 s stagger, plus state-lock waits. And if
+REM  state\all_member_budget.json cannot be saved, the dead phase finds no record and gets a FULL budget again.
+REM  KILL: 0 = unbounded. Any gate rc other than 0 or 20 makes the wrapper fall back to the pre-gate pass.
+set TARGET_ALLMEMBER_BUDGET_S=720
+REM  TARGET_ALLMEMBER_PX_HOLD_S=1800: a PX wall (px_wall, rc 5) is recorded per account (state\ensure_armed.json
+REM  all_member_px_wall) and honoured 6 h in every phase like needs_code; ALSO, while ANY px_wall record is younger
+REM  than this many seconds (same home IP: a forced login into a walled IP deepens the wall), no account gets a
+REM  typed login, in this pass or in a later phase: those accounts end login_failed with the reason logged. 0 = no hold.
+REM  ensure_armed's scheduled forced logins (23:15 / 01:30 and its exit-87 mode) honour the SAME hold and the 6 h
+REM  walled-account rule (ensure_armed.px_hold_s owns the default); a record the state file would not take is kept in
+REM  state\all_member_hold.json, which every check reads too.
+REM  DISABLE NOTE: state\ensure_armed.disable does NOT stop this gate's forced logins (it only governs ensure_armed's
+REM  own scheduled runs). TARGET_START_ALL_MEMBERS=0 is the switch for the gate.
+set TARGET_ALLMEMBER_PX_HOLD_S=1800
+set TARGET_ALLMEMBER_CLEAR_SKIP=1
+set TARGET_ALLMEMBER_BOOT_LINE=1
+set TARGET_ALLMEMBER_REQUIRE_WAIT_S=300
+set TARGET_ALLMEMBER_REQUIRE_MAX_WAITS=36
+
 REM ---------------------------------------------------------------------------
 REM  Multi-account session refresh ? run ONCE, before the restart loop.
 REM
@@ -1864,8 +1960,33 @@ if exist "%~dp0config\target_accounts.json" (
     REM NOTE: uses !delayed! expansion ? the old %ERRORLEVEL% here expanded at
     REM PARSE time of this whole block (always 0), so failed logins were logged
     REM as code=0 and went unnoticed.
+    set "ALLMEMBER_ON="
+    set "ALLMEMBER_RC=0"
+    set "AM_FALLBACK="
+    if "!TARGET_START_ALL_MEMBERS!"=="warn" set "ALLMEMBER_ON=1"
+    if "!TARGET_START_ALL_MEMBERS!"=="require" set "ALLMEMBER_ON=1"
+    if defined ALLMEMBER_ON (
+        echo [!date! !time!] ALLMEMBER gate: all_members.py --phase start >> "%RUNLOG%"
+        "%PYTHON%" tools\ops\all_members.py --phase start --runlog "%RUNLOG%"
+        set "ALLMEMBER_RC=!ERRORLEVEL!"
+        echo [!date! !time!] ALLMEMBER gate done code=!ALLMEMBER_RC! ^(0 = all members, 20 = not all^) >> "%RUNLOG%"
+        if not "!ALLMEMBER_RC!"=="0" if not "!ALLMEMBER_RC!"=="20" set "AM_FALLBACK=1"
+        if defined AM_FALLBACK echo [!date! !time!] ALLMEMBER gate FAILED with code !ALLMEMBER_RC! -- falling back to the pre-gate pass for this start >> "%RUNLOG%"
+        if defined AM_FALLBACK set "ALLMEMBER_RC=0"
+        if not defined AM_FALLBACK set "RELOGIN_NO_TYPED_LOGIN=1"
+    )
     "%PYTHON%" relogin_one.py all
     echo [!date! !time!] account login done code=!ERRORLEVEL! >> "%RUNLOG%"
+    set "RELOGIN_NO_TYPED_LOGIN="
+    REM the refresh-only pass records accounts whose LIVE /account check failed; give them the same capped login
+    if defined ALLMEMBER_ON if not defined AM_FALLBACK (
+        echo [!date! !time!] ALLMEMBER gate: all_members.py --phase dead >> "%RUNLOG%"
+        "%PYTHON%" tools\ops\all_members.py --phase dead --runlog "%RUNLOG%"
+        set "AM_RC=!ERRORLEVEL!"
+        echo [!date! !time!] ALLMEMBER dead phase done code=!AM_RC! >> "%RUNLOG%"
+        if "!AM_RC!"=="0" set "ALLMEMBER_RC=0"
+        if "!AM_RC!"=="20" set "ALLMEMBER_RC=20"
+    )
 ) else (
     echo [INFO] config\target_accounts.json not found ? single-account legacy mode ^(relogin.py^).
 )
@@ -1884,6 +2005,24 @@ if not "%DROP_READINESS_SKIP%"=="1" (
     "%PYTHON%" check_session_readiness.py
     echo [!date! !time!] drop-readiness check done code=!ERRORLEVEL! >> "%RUNLOG%"
 )
+
+REM FX-1210-ALLMEMBER require mode (not armed): hold the launch until every enabled account is a member.
+REM Re-classifies the jars only, never a typed login; bounded, then launches anyway.
+set /a AM_WAITS=0
+:allmember_wait
+if not "!TARGET_START_ALL_MEMBERS!"=="require" goto :allmember_done
+if "!ALLMEMBER_RC!"=="0" goto :allmember_done
+if !AM_WAITS! GEQ !TARGET_ALLMEMBER_REQUIRE_MAX_WAITS! (
+    echo [!date! !time!] ALLMEMBER require: gave up waiting after !AM_WAITS! checks -- launching anyway >> "%RUNLOG%"
+    echo ALLMEMBER require: waited long enough, launching with the accounts that ARE members.
+    goto :allmember_done
+)
+ping -n !TARGET_ALLMEMBER_REQUIRE_WAIT_S! 127.0.0.1 >nul
+"%PYTHON%" tools\ops\all_members.py --phase recheck --runlog "%RUNLOG%"
+set "ALLMEMBER_RC=!ERRORLEVEL!"
+set /a AM_WAITS+=1
+goto :allmember_wait
+:allmember_done
 
 set /a ATTEMPT=0
 set /a RELOGIN_BURSTS=0
@@ -1941,13 +2080,6 @@ REM  Kill: edit the set line below to ENSURE_ARMED_EXIT87=0 (it overwrites any e
 REM  value on every pass, so setting the variable outside this file does nothing).
 REM ---------------------------------------------------------------------------
 set ENSURE_ARMED_EXIT87=1
-REM ENSURE_ARMED_PROFILE_SIGNALS (2026-10-19, C-1018-20/22, guestprof v2 verified): the exit-87
-REM branch below (and the scheduled ensure-armed tasks, via the USER environment set with setx)
-REM treat a fresh relogin 'GUEST (sut=G)' label or a boot-probe failure as 'this PROFILE needs its
-REM ONE scripted forced login' (at most 1 per account per 6 h, fail-closed stamp, voided by a newer
-REM success). Both the task and this wrapper must see the same value. Kill: set it to 0 here
-REM AND reg delete HKCU\Environment /v ENSURE_ARMED_PROFILE_SIGNALS /f.
-set ENSURE_ARMED_PROFILE_SIGNALS=1
 REM ENSURE_ARMED_ROWLOG (2026-10-19 build C-1018-31, ARMED 2026-10-20 after an Opus pre-arming
 REM verifier): when ensure_armed maps a boot_check to a non-GREEN verdict it logs ONE [BOOTROWS]
 REM line naming the failing rows (log only, never changes the verdict). The scheduled tasks read
@@ -1970,7 +2102,20 @@ if "%EXITCODE%"=="87" (
         ping -n 601 127.0.0.1 >nul
         set /a RELOGIN_BURSTS=0
     )
-    if "!ENSURE_ARMED_EXIT87!"=="1" (
+    REM FX-1210-ALLMEMBER: with the gate armed it replaces ensure_armed --mode exit87 here, which
+    REM returns at once when state\ensure_armed.disable exists. The typed-login caps are shared.
+    set "AM_FALLBACK="
+    if not defined ALLMEMBER_ON set "AM_FALLBACK=1"
+    if defined ALLMEMBER_ON (
+        echo [!date! !time!] ALLMEMBER gate: all_members.py --phase exit87 >> "%RUNLOG%"
+        "%PYTHON%" tools\ops\all_members.py --phase exit87 --runlog "%RUNLOG%"
+        set "AM_RC=!ERRORLEVEL!"
+        echo [!date! !time!] ALLMEMBER gate done code=!AM_RC! >> "%RUNLOG%"
+        if not "!AM_RC!"=="0" if not "!AM_RC!"=="20" set "AM_FALLBACK=1"
+        if defined AM_FALLBACK echo [!date! !time!] ALLMEMBER gate FAILED with code !AM_RC! -- falling back to ensure_armed exit87 and the pre-gate relogin pass >> "%RUNLOG%"
+        if not defined AM_FALLBACK set "RELOGIN_NO_TYPED_LOGIN=1"
+    )
+    if defined AM_FALLBACK if "!ENSURE_ARMED_EXIT87!"=="1" (
         echo [!date! !time!] guest-account forced login: ensure_armed.py --mode exit87 >> "%RUNLOG%"
         "%PYTHON%" tools\ops\ensure_armed.py --mode exit87
         echo [!date! !time!] guest-account forced login done code=!ERRORLEVEL! >> "%RUNLOG%"
@@ -1979,6 +2124,12 @@ if "%EXITCODE%"=="87" (
         echo [!date! !time!] account relogin: relogin_one.py all >> "%RUNLOG%"
         "%PYTHON%" relogin_one.py all
         echo [!date! !time!] account relogin done code=!ERRORLEVEL! >> "%RUNLOG%"
+    )
+    set "RELOGIN_NO_TYPED_LOGIN="
+    if defined ALLMEMBER_ON if not defined AM_FALLBACK (
+        echo [!date! !time!] ALLMEMBER gate: all_members.py --phase dead >> "%RUNLOG%"
+        "%PYTHON%" tools\ops\all_members.py --phase dead --runlog "%RUNLOG%"
+        echo [!date! !time!] ALLMEMBER dead phase done code=!ERRORLEVEL! >> "%RUNLOG%"
     )
 ) else (
     set /a RELOGIN_BURSTS=0

@@ -57,11 +57,30 @@ MANIFEST_ARMED = {
     "TARGET_HARVEST_RESERVE_CLEAN_S": "600",
     "TARGET_HARVEST_RESERVE_RETRY_S": "600",
     "TARGET_HARVEST_RESERVE_MAX_HDR_BYTES": "15500",
+    # ARMED 2026-11-20 (FX-1120-STALE, pre-registered experiment): sets that age out of the fresh bank
+    # are kept up to 4 h (60 per account) and ride a shot ONLY when the fresh tier is empty -- the shot
+    # that would otherwise fire page_signed (1/284 reach the cart service, 0 carts ever). Readout:
+    # q.py cred_wall2 row banked_stale + q.py cred_stale_age. KEEP if clearly above page_signed; KILL (=0)
+    # if it matches page_signed or draws 403/431/503/PX escalation.
+    "TARGET_HARVEST_STALE_TIER_S": "14400",
+    "TARGET_HARVEST_STALE_TIER_N": "60",
     "TARGET_PX_FILLED_STRONG": "1",  # ARMED 2026-11-18 (FX-1118-PXFILLED, claims-verifier CONFIRMED-w-caveats): the real cross-origin Press&Hold fires ONLY px_container_filled; without this the harvest did not park and hammered the wall ~6944x/night, burning the home IP's PX reputation (fresh-guest home 89-100% filled vs 33% on a diff resi IP). =1 parks a FILLED container. Requires TARGET_HARVEST_PX_RECONFIRM=1. Kill: 0.
     "TARGET_HARVEST_ACTIVE_WINDOW": "1800-1000",  # ARMED 2026-11-18 (FX-1118-QUIET): gate harvest to a daily active window (quiet 10:00-18:00 midday, where no drop has been observed) so it does not keep a hot bank 24/7 -- the round-the-clock PDP traffic is what burned the home IP's PX reputation. A live purchase still harvests. Kill: blank it.
     "TARGET_PO_2XX_AMBIGUOUS": "1",
     "TARGET_FOREIGN_KEEP_WON": "1",
     "TARGET_BOOT_SKIP_FAILED_W1": "1",
+    # ARMED 2026-12-10 (FX-1210-ALLMEMBER): pre-launch member gate (auto scripted forced login for any
+    # non-member account, capped) + boot visibility. warn = never blocks the launch; =require is the operator's option.
+    "TARGET_START_ALL_MEMBERS": "warn",
+    "TARGET_ALLMEMBER_MAX_ATTEMPTS": "2",
+    "TARGET_ALLMEMBER_CAP_PER_6H": "2",
+    "TARGET_ALLMEMBER_RETRY_DELAY_S": "120",
+    "TARGET_ALLMEMBER_BUDGET_S": "720",
+    "TARGET_ALLMEMBER_PX_HOLD_S": "1800",
+    "TARGET_ALLMEMBER_CLEAR_SKIP": "1",
+    "TARGET_ALLMEMBER_BOOT_LINE": "1",
+    "TARGET_ALLMEMBER_REQUIRE_WAIT_S": "300",
+    "TARGET_ALLMEMBER_REQUIRE_MAX_WAITS": "36",
     "TARGET_TOKEN_KEEPFRESH": "0",
     "TARGET_RELOGIN_MAX_PER_6H": "0",
     # read by the audit at bat:1228 / :1350 (lane note); pinned as they are today
