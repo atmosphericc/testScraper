@@ -97,6 +97,16 @@ class Fake:
             return 4, "[LOGIN] FAILKIND post-password=needs_code"
         if o == "px":
             return 5, "[LOGIN] FAILKIND post-password=px_wall"
+        if o == "untyped":
+            return 1, ("[LOGIN] username field NOT found\n"
+                       f"[RESULT] {acct}: FX-1210 actual typed attempts=0 username_typed=0 kind=stall")
+        if o == "untyped_px":
+            return 5, (f"[LOGIN] FAILKIND username-missing=px_wall\n"
+                       f"[RESULT] {acct}: FX-1210 actual typed attempts=0 username_typed=0 kind=px_wall")
+        if o == "email_only":      # typed the email, the password step was never reached
+            return 1, (f"[RESULT] {acct}: FX-1210 actual typed attempts=0 username_typed=1 kind=stall")
+        if o == "old_fx0":         # pre-12-13 style line without username_typed=, K=0
+            return 1, (f"[RESULT] {acct}: FX-1210 actual typed attempts=0 kind=stall")
         if o == "corrupt":
             self.env.jar(acct).write_text("{not json", encoding="utf-8")
             return 1, "boom"
@@ -1166,8 +1176,11 @@ def main():
     check("f2_rc5_beats_earlier_needs_code", AM._kind_from(5, "FAILKIND password=needs_code\nFAILKIND post-password=px_wall\n") == "px_wall")
     check("f2_rc4_is_needs_code", AM._kind_from(4, "") == "needs_code" and AM._kind_from(4, "FAILKIND x=px_wall") == "needs_code")
     check("f2_rc124_last_kind_needs_code", AM._kind_from(124, "FAILKIND a=stall\nFAILKIND b=needs_code\n") == "needs_code")
-    check("f2_rc1_any_px_wins", AM._kind_from(1, "FAILKIND a=px_wall\nFAILKIND b=needs_code\n") == "px_wall"
-          and AM._kind_from(1, "FAILKIND a=needs_code\nFAILKIND b=px_wall\n") == "px_wall")
+    # 12-13 (H3, deliberate rule change): the exit code decides; the text is read only for rc 124 / no rc
+    check("f2_rc124_any_px_wins", AM._kind_from(124, "FAILKIND a=px_wall\nFAILKIND b=needs_code\n") == "px_wall"
+          and AM._kind_from(124, "FAILKIND a=needs_code\nFAILKIND b=px_wall\n") == "px_wall")
+    check("f2_rc1_text_ignored_now", AM._kind_from(1, "FAILKIND a=px_wall\nFAILKIND b=needs_code\n") == ""
+          and AM._kind_from(1, "FAILKIND a=needs_code\n") == "" and AM._kind_from(0, "FAILKIND a=px_wall") == "")
     check("f2_rc1_last_kind_stall_is_empty", AM._kind_from(1, "FAILKIND a=needs_code\nFAILKIND b=stall\n") == "" and AM._kind_from(1, "") == "")
 
     # ---- F3: save_state_preserving keeps gate-owned keys from disk ----
@@ -1193,6 +1206,799 @@ def main():
     except Exception:
         r4, raised = "x", True
     check("f4_pre1970_wrapper_line_no_raise", not raised and r4 is None, r4)
+
+
+    # ================= 12-13: untyped attempts (login page never offered the username field) =================
+    from datetime import datetime as _dt2
+
+    def _iso2(t):
+        return _dt2.fromtimestamp(t).isoformat(timespec="seconds")
+
+    # G1: an untyped attempt does not consume the typed cap (2 untyped opens, then a typed login still allowed)
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {})
+    f = Fake(e, {"business": ["untyped", "untyped"]})
+    v, _, msgs = run_repair(e, f)
+    st, _ = EA.load_state_strict(EA.STATE)
+    check("g1_untyped_both_rounds_ran", len(f.calls) == 2 and v["business"] == "login_failed", (f.calls, v, msgs))
+    check("g1_untyped_not_in_typed_list", not (st.get(AM.ATTEMPTS_KEY) or {}).get("business")
+          and not (st.get("last_forced_login") or {}).get("business"), st)
+    check("g1_untyped_recorded_in_own_key", len((st.get(AM.UNTYPED_KEY) or {}).get("business", [])) == 2, st)
+    check("g1_untyped_message", any("login page did not offer a username field (nothing typed; untyped 1/4 in 6 h)" in m for m in msgs)
+          and any("untyped 2/4 in 6 h" in m for m in msgs), msgs)
+    f = Fake(e, {"business": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    check("g1_typed_cap_untouched_login_still_runs", len(f.calls) == 1 and v["business"] == "member", (f.calls, v, msgs))
+
+    # G2: the untyped cap (default 4) stops further page-opens
+    e = Env(("member", "guest", "member"))
+    now_ = time.time()
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: {"business": [now_ - 3000, now_ - 2000, now_ - 1000, now_ - 500]}})
+    f = Fake(e, {"business": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    check("g2_untyped_cap_4_blocks_open", f.calls == [] and v["business"] == "login_failed"
+          and any("untyped page-open cap reached (4/4 in 6 h" in m for m in msgs), (f.calls, v, msgs))
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: {"business": [now_ - 3000, now_ - 2000, now_ - 1000]}})
+    f = Fake(e, {"business": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    check("g2_three_untyped_still_allows_one", len(f.calls) == 1 and v["business"] == "member", (f.calls, v))
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: {"business": [now_ - 7 * 3600] * 6}})
+    f = Fake(e, {"business": ["ok"]})
+    v, _, _ = run_repair(e, f)
+    check("g2_old_untyped_age_out", len(f.calls) == 1 and v["business"] == "member", (f.calls, v))
+    os.environ["TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H"] = "1"
+    e = Env(("member", "guest", "member"))
+    f = Fake(e, {"business": ["untyped", "untyped"]})
+    v, _, msgs = run_repair(e, f)
+    check("g2_cap_env_knob_1", len(f.calls) == 1 and any("untyped page-open cap reached (1/1" in m for m in msgs), (f.calls, msgs))
+    os.environ.pop("TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H")
+    check("g2_gate_owned_key_listed", AM.UNTYPED_KEY in EA._GATE_OWNED_KEYS)
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: {"business": [now_]}})
+    EA.save_state_preserving({"last_forced_login": {}})
+    check("g2_gate_owned_key_survives_ensure_armed_save",
+          json.loads(EA.STATE.read_text(encoding="utf-8")).get(AM.UNTYPED_KEY) == {"business": [now_]})
+
+    # G3: px_wall classified on an UNTYPED attempt still records the hold exactly like a typed one
+    e = Env(("member", "guest", "guest"))
+    EA.save_json(EA.STATE, {})
+    f = Fake(e, {"business": ["untyped_px"], "alt-1": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    st, _ = EA.load_state_strict(EA.STATE)
+    check("g3_px_on_untyped_sets_record", v["business"] == "px_wall" and "business" in (st.get(AM.PX_KEY) or {}), (v, list(st)))
+    check("g3_px_on_untyped_holds_others", [c[0] for c in f.calls] == ["business"] and v["alt-1"] == "login_failed"
+          and any("PX wall on business" in m for m in msgs), (f.calls, v, msgs))
+    check("g3_px_untyped_not_typed", not (st.get(AM.ATTEMPTS_KEY) or {}).get("business")
+          and len((st.get(AM.UNTYPED_KEY) or {}).get("business", [])) == 1, st)
+
+    # G4: relogin.log pairing -- attempt line + typed=0 -> not counted; no result line -> counted; typed=1 -> counted
+    e = Env(("member", "guest", "member"))
+    lg = e.d / "logs" / "relogin.log"
+    t0 = time.time() - 600
+    def _w(lines):
+        lg.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _w([f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3",
+        f"{_iso2(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("g4_attempt_plus_typed0_not_counted", AM.relogin_log_attempts("business", time.time(), root=e.d) == 0)
+    check("g4_external_login_ts_skips_untyped", EA.external_login_ts("business", time.time(), 6, e.d) == 0.0)
+    _w([f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3"])
+    check("g4_attempt_without_result_counted", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1)
+    check("g4_external_login_ts_sees_typed", EA.external_login_ts("business", time.time(), 6, e.d) > 0)
+    _w([f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3",
+        f"{_iso2(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=1 username_typed=1 kind=stall"])
+    check("g4_typed1_counted", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1)
+    _w([f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3", f"{_iso2(t0 + 10)} [ACCOUNT] business: attempt 2/3",
+        f"{_iso2(t0 + 20)} [ACCOUNT] business: attempt 3/3",
+        f"{_iso2(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=2 username_typed=2 kind=stall"])
+    check("g4_three_lines_typed2_counts_two", AM.relogin_log_attempts("business", time.time(), root=e.d) == 2)
+    # a result line of ANOTHER account does not pair; an unclosed group before a new 'attempt 1/3' counts in full
+    _w([f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3",
+        f"{_iso2(t0 + 5)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall",
+        f"{_iso2(t0 + 60)} [ACCOUNT] business: attempt 1/3",
+        f"{_iso2(t0 + 90)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("g4_other_account_result_not_paired", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1)
+    # today's two 13:2x lines (old counter logged attempts=1) still count as typed
+    _w([f"{_iso2(t0)} [ACCOUNT] primary: attempt 1/3",
+        f"{_iso2(t0 + 40)} [RESULT] primary: FX-1210 actual typed attempts=1 kind=stall",
+        f"{_iso2(t0 + 100)} [ACCOUNT] primary: attempt 1/3",
+        f"{_iso2(t0 + 140)} [RESULT] primary: FX-1210 actual typed attempts=1 kind=stall"])
+    check("g4_old_format_result_lines_count_typed", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 2)
+    # end to end: untyped call whose output lands in relogin.log must not count at the cap check either
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {})
+    (e.d / "logs" / "relogin.log").write_text(
+        f"{_iso2(t0)} [ACCOUNT] business: attempt 1/3\n{_iso2(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall\n"
+        f"{_iso2(t0 + 100)} [ACCOUNT] business: attempt 1/3\n{_iso2(t0 + 130)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall\n",
+        encoding="utf-8")
+    f = Fake(e, {"business": ["ok"]})
+    v, _, _ = run_repair(e, f)
+    check("g4_log_untyped_pairs_do_not_trip_typed_cap", len(f.calls) == 1 and v["business"] == "member", (f.calls, v))
+    check("g4_typed_from_output", AM.typed_from_output("x\n[RESULT] a: FX-1210 actual typed attempts=0 username_typed=0 kind=stall") == 0
+          and AM.typed_from_output("[RESULT] a: FX-1210 actual typed attempts=2 kind=stall") == 2 and AM.typed_from_output("nothing") is None)
+
+    # G5: relogin_one -- classifier + probe on a "username-missing" page; typed counters; early returns probe
+    import relogin_one as R5
+    check("g5_cls_username_missing_px_wall", R5._classify_info({"title": "Target", "text": "", "headings": [], "px": True}) == "px_wall")
+    check("g5_cls_username_missing_press_hold", R5._classify_info({"text": "Press & Hold to confirm you are a human", "px": False}) == "px_wall")
+    check("g5_cls_username_missing_blank_is_stall", R5._classify_info({"title": "", "text": "", "px": False, "bodyLen": 0}) == "stall")
+    src5 = (ROOT / "relogin_one.py").read_text(encoding="utf-8")
+    check("g5_username_missing_probed", 'await _stall_probe(tab, "username-missing")' in src5
+          and src5.index('username field NOT found') < src5.index('_stall_probe(tab, "username-missing")'))
+    check("g5_other_early_returns_probed", 'await _stall_probe(tab, "password-missing")' in src5 and 'await _stall_probe(tab, "password-vanished")' in src5)
+    check("g5_probe_logs_cookie_names_and_px", "cookieNames" in src5 and "px-captcha" in src5 and "px_iframes" in src5
+          and "login|session|token|px|_px" in src5 and "cookie_names(non-HttpOnly, filtered)" in src5)
+    check("g5_probe_never_logs_cookie_values", ".filter(c => c.indexOf('=') > 0).map(c => c.split('=')[0].trim())" in src5)
+    check("g5_typed_counter_at_password_submit", src5.index("_PW_SUBMITTED += 1") < src5.index('await _advance(tab, _password_present, "password")')
+          and src5.index("_PW_SUBMITTED += 1") > src5.index("password typed + verified") - 400
+          and "username_typed={_USERNAME_TYPED}" in src5 and "actual typed attempts={_PW_SUBMITTED}" in src5)
+
+    class _Tab:
+        def __init__(self, info=None, boom=False):
+            self.info, self.boom, self.shots, self.url = info, boom, [], "https://www.target.com/login"
+        async def get(self, u):
+            return None
+        async def evaluate(self, js, *a, **k):
+            if self.boom:
+                raise RuntimeError("cdp gone")
+            return self.info
+        async def save_screenshot(self, path):
+            self.shots.append(path)
+            raise OSError("no disk in test")
+
+    _tmplog = Path(tempfile.mkdtemp(prefix="allm_g5_")) / "relogin.log"
+    R5._LOGFILE = _tmplog
+    _real_sleep, _real_find = asyncio.sleep, R5._find_input
+    async def _nosleep(*a, **k):
+        return None
+    async def _nofind(*a, **k):
+        return None
+    asyncio.sleep, R5._find_input = _nosleep, _nofind
+    os.environ["TARGET_LOGIN_CLASSIFY"] = "1"
+    try:
+        info_px = {"url": "https://www.target.com/login?client_id=x&token=SECRET#frag", "title": "Access to this page", "px": True,
+                   "pxEl": 1, "pxFrame": 1, "frames": 2, "ready": "complete", "bodyLen": 40,
+                   "cookieNames": ["_px3", "login-session"], "alerts": [], "headings": ["Press & Hold"], "inputs": [], "buttons": [],
+                   "text": "Press & Hold to confirm you are a human"}
+        tb = _Tab(info_px)
+        R5._USERNAME_TYPED = R5._PW_SUBMITTED = 0
+        okk = asyncio.run(R5.login(tb, "primary@example.invalid", "pw"))
+        txt = _tmplog.read_text(encoding="utf-8")
+        check("g5_login_username_missing_returns_false_and_px_wall", okk is False and R5._LAST_FAIL_KIND == "px_wall", R5._LAST_FAIL_KIND)
+        check("g5_login_username_missing_probe_lines", "username field NOT found" in txt and "FAILKIND username-missing=px_wall" in txt
+              and "username-missing: url='https://www.target.com/login'" in txt and "SECRET" not in txt
+              and "cookie_names(non-HttpOnly, filtered)=['_px3', 'login-session']" in txt and "px_elements=1 px_iframes=1" in txt, txt[-900:])
+        check("g5_login_nothing_typed", R5._USERNAME_TYPED == 0 and R5._PW_SUBMITTED == 0)
+        check("g5_screenshot_attempted_and_failure_survived", len(tb.shots) == 1 and "screenshot failed" in txt)
+        # a probe against a dead tab never raises and leaves a plain stall
+        R5._LAST_FAIL_KIND = ""
+        asyncio.run(R5._stall_probe(_Tab(boom=True), "username-missing"))
+        check("g5_probe_never_raises_on_dead_tab", "probe failed" in _tmplog.read_text(encoding="utf-8"))
+        # a hung evaluate is bounded by the probe's own timeout (shortened here)
+        class _Hang(_Tab):
+            async def evaluate(self, js, *a, **k):
+                await _real_sleep(30)
+        _rwf = asyncio.wait_for
+        asyncio.wait_for = lambda c, timeout: _rwf(c, timeout=0.2)
+        try:
+            t_h = time.time()
+            asyncio.run(R5._stall_probe(_Hang(), "username-missing"))
+            check("g5_probe_bounded_on_hung_evaluate", time.time() - t_h < 5)
+        finally:
+            asyncio.wait_for = _rwf
+    finally:
+        asyncio.sleep, R5._find_input = _real_sleep, _real_find
+        os.environ.pop("TARGET_LOGIN_CLASSIFY", None)
+
+    # G6: no SyntaxWarning in any of the four modules (compile with warnings as errors)
+    import warnings
+    for rel in ("tools/ops/all_members.py", "relogin_one.py", "tools/ops/ensure_armed.py", "tools/predrop/boot_check.py"):
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                compile((ROOT / rel).read_text(encoding="utf-8"), rel, "exec")
+            okw = True
+        except Exception as ex:
+            okw = repr(ex)
+        check(f"g6_no_syntaxwarning_{Path(rel).stem}", okw is True, okw)
+
+    # G7: the bat arms the untyped cap next to the other ALLMEMBER lines
+    bat7 = (ROOT / "run_bot_with_nightly_restart.bat").read_text(encoding="utf-8", errors="replace")
+    check("g7_bat_arms_untyped_cap", "set TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=4" in bat7)
+
+    # G8: FX-1213-SIGNOUT -- RELOGIN_SIGNOUT_HARD (flag off = the old call sequence; on = hard clear + probe)
+    import asyncio as _aio
+    import re as _re8
+    import zendriver as _uc8
+    bat8 = (ROOT / "run_bot_with_nightly_restart.bat").read_text(encoding="utf-8", errors="replace")
+    check("g8_bat_arms_signout_hard_once", len(_re8.findall(r"(?m)^set RELOGIN_SIGNOUT_HARD=1\s*$", bat8)) == 1 and "FX-1213-SIGNOUT" in bat8)
+    check("g8_flag_not_in_ea_login_env_pinned_by_money_diff", "RELOGIN_SIGNOUT_HARD" not in EA.LOGIN_ENV)
+    check("g8_flag_reaches_gate_forced_login_env",
+          'env.setdefault("RELOGIN_SIGNOUT_HARD"' in (ROOT / "tools" / "ops" / "all_members.py").read_text(encoding="utf-8")
+          and (ROOT / "tools" / "ops" / "all_members.py").read_text(encoding="utf-8").index('env.setdefault("RELOGIN_SIGNOUT_HARD"')
+          < (ROOT / "tools" / "ops" / "all_members.py").read_text(encoding="utf-8").index('"relogin_one.py", a, "--force"]'))
+    check("g8_gate_passes_login_env", "env = dict(ea.LOGIN_ENV)" in (ROOT / "tools" / "ops" / "all_members.py").read_text(encoding="utf-8"))
+    check("g8_ensure_armed_runs_use_login_env",
+          (ROOT / "tools" / "ops" / "ensure_armed.py").read_text(encoding="utf-8").count('"--force"], env_extra=LOGIN_ENV') == 2)
+    import relogin_one as R8
+
+    class _T8Tab:
+        """Fake tab. Records every call. `sessioned` = list of verdicts for successive /account loads (True = stays)."""
+        def __init__(self, sessioned, fail_cdp=False):
+            self.calls, self.url, self.sess, self.n, self.fail_cdp = [], "", list(sessioned), 0, fail_cdp
+        async def get(self, u):
+            self.calls.append(("get", u))
+            if u.endswith("/account"):
+                stay = self.sess[min(self.n, len(self.sess) - 1)]
+                self.n += 1
+                self.url = "https://www.target.com/account" if stay else "https://www.target.com/login?client_id=x"
+            else:
+                self.url = u
+        async def evaluate(self, js, *a, **k):
+            self.calls.append(("evaluate", js[:30]))
+            if "location.href" in js:
+                return self.url
+            return None
+        async def send(self, cmd):
+            m = cmd.gi_frame.f_code.co_name if hasattr(cmd, "gi_frame") else str(cmd)
+            self.calls.append(("send", m))
+            if self.fail_cdp and m != "get_cookies":
+                raise RuntimeError("unsupported")
+            if m == "get_cookies":
+                return []
+            return None
+
+    _log8 = Path(tempfile.mkdtemp(prefix="allm_g8_")) / "relogin.log"
+    R8._LOGFILE = _log8
+    _rs8, _re_find8, _re_exp = _aio.sleep, R8._find_input, R8._export_cookies
+    async def _ns(*a, **k):
+        return None
+    async def _ne(tab):
+        return []
+    _aio.sleep, R8._export_cookies = _ns, _ne
+    try:
+        os.environ.pop("RELOGIN_SIGNOUT_HARD", None)
+        t_off = _T8Tab([True])
+        r_off = _aio.run(R8.full_signout(t_off))
+        seq_off = [c[0] + ":" + (c[1] if c[0] == "get" or c[0] == "send" else "evaluate") for c in t_off.calls]
+        check("g8_off_identical_sequence", r_off is False and seq_off == [
+            "get:https://www.target.com", "evaluate:evaluate", "send:clear_browser_cookies",
+            "get:https://www.target.com/account"], seq_off)
+        check("g8_off_no_incomplete_flag_no_extra_fields", R8._SIGNOUT_INCOMPLETE is False
+              and "hard clear" not in _log8.read_text(encoding="utf-8")
+              and "sut=" not in _log8.read_text(encoding="utf-8"))
+        os.environ["RELOGIN_SIGNOUT_HARD"] = "1"
+        # on, signed out at once: no hard clear, no probe flag, extras logged
+        t_a = _T8Tab([False])
+        check("g8_on_signed_out_no_escalation", _aio.run(R8.full_signout(t_a)) is True and R8._SIGNOUT_INCOMPLETE is False
+              and not any(c[1] == "clear_data_for_origin" for c in t_a.calls))
+        # on, first sessioned, second clean; every CDP call fails
+        t_b = _T8Tab([True, False], fail_cdp=True)
+        r_b = _aio.run(R8.full_signout(t_b))
+        txt8 = _log8.read_text(encoding="utf-8")
+        n_origin = sum(1 for c in t_b.calls if c == ("send", "clear_data_for_origin"))
+        check("g8_on_hard_clear_attempted_all_calls", n_origin == 4 and ("send", "clear_cookies") in t_b.calls
+              and sum(1 for c in t_b.calls if c == ("send", "clear_browser_cookies")) == 2, t_b.calls)
+        check("g8_on_cdp_failures_swallowed_and_logged", r_b is True and R8._SIGNOUT_INCOMPLETE is False
+              and "hard clear: clear_data_for_origin https://login.target.com failed" in txt8)
+        check("g8_on_reverify_logged", "hard clear (reason=still_has_session) -> SIGNED OUT" in txt8 and "sut=none" in txt8 and "href=" in txt8)
+        # on, still sessioned after the hard clear: incomplete flag, False, no raise
+        t_c = _T8Tab([True, True])
+        r_c = _aio.run(R8.full_signout(t_c))
+        check("g8_on_still_sessioned_marks_incomplete", r_c is False and R8._SIGNOUT_INCOMPLETE is True
+              and "hard clear (reason=still_has_session) -> STILL HAS SESSION" in _log8.read_text(encoding="utf-8"))
+        # the caller: probe "signout-incomplete" runs after full_signout and BEFORE login() navigates, login still proceeds
+        src8 = (ROOT / "relogin_one.py").read_text(encoding="utf-8")
+        i_so = src8.index("            await full_signout(tab)\n            if _SIGNOUT_INCOMPLETE:")
+        i_pr = src8.index('await _stall_probe(tab, "signout-incomplete")', i_so)
+        i_lg = src8.index("ok = await login(tab, acc[\"username\"]", i_so)
+        # H3 (deliberate): the only abort is the px_wall one, and only under TARGET_LOGIN_CLASSIFY
+        check("g8_probe_before_login_and_no_abort", i_so < i_pr < i_lg and src8[i_so:i_lg].count("break") == 1
+              and "_classify_on() and _LAST_FAIL_KIND == \"px_wall\"" in src8[i_so:i_lg])
+        # login() still runs its username search after the probe (fake login path): probe label is accepted and never raises
+        R8._find_input = lambda *a, **k: _ne(None)
+        t_d = _T8Tab([True, True])
+        t_d.evaluate = lambda js, *a, **k: _ne(None)
+        _aio.run(R8._stall_probe(t_d, "signout-incomplete"))
+        check("g8_probe_label_never_raises_on_empty_page", True)
+    finally:
+        _aio.sleep, R8._find_input, R8._export_cookies = _rs8, _re_find8, _re_exp
+        os.environ.pop("RELOGIN_SIGNOUT_HARD", None)
+
+    # ================= 12-13 fix round: H1..H9 =================
+    import asyncio as _hio
+    import re as _hre
+    import subprocess as _hsub
+    import types as _htypes
+    from datetime import datetime as _hdt
+
+    def _hiso(t):
+        return _hdt.fromtimestamp(t).isoformat(timespec="seconds")
+
+    def _hst():
+        return json.loads(EA.STATE.read_text(encoding="utf-8")) if EA.STATE.exists() else {}
+
+    # ---- H1: UNTYPED cap 0 = untyped accounting OFF (not "refuse every login") ----
+    os.environ["TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H"] = "0"
+    try:
+        e = Env(("member", "guest", "member"))
+        EA.save_json(EA.STATE, {})
+        f = Fake(e, {"business": ["ok"]})
+        v, _, msgs = run_repair(e, f)
+        check("h1_cap0_guest_login_runs", len(f.calls) == 1 and v["business"] == "member"
+              and not any("untyped" in m for m in msgs), (f.calls, v, msgs))
+        e = Env(("member", "guest", "member"))
+        EA.save_json(EA.STATE, {})
+        f = Fake(e, {"business": ["untyped", "untyped"]})
+        v, _, msgs = run_repair(e, f)
+        st = _hst()
+        check("h1_cap0_untyped_attempt_counts_as_typed", len(f.calls) == 2 and not st.get(AM.UNTYPED_KEY)
+              and len((st.get(AM.ATTEMPTS_KEY) or {}).get("business", [])) == 2
+              and st.get("last_forced_login", {}).get("business") and not any("untyped" in m for m in msgs), (st, msgs))
+        # the typed cap (2 / 6 h) is now full exactly as before 12-13: a third login is refused by the TYPED cap
+        f = Fake(e, {"business": ["ok"]})
+        v, _, msgs = run_repair(e, f)
+        check("h1_cap0_typed_cap_full_blocks_third", f.calls == [] and any("forced-login cap reached" in m for m in msgs), (f.calls, msgs))
+        # the log scan: a typed=0 username_typed=0 call counts again, and so does external_login_ts
+        e = Env(("member", "guest", "member"))
+        t0 = time.time() - 600
+        (e.d / "logs" / "relogin.log").write_text(
+            f"{_hiso(t0)} [ACCOUNT] business: attempt 1/3\n"
+            f"{_hiso(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall\n", encoding="utf-8")
+        check("h1_cap0_log_untyped_group_counts", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1
+              and EA.external_login_ts("business", time.time(), 6, e.d) > 0)
+        os.environ["TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H"] = "4"
+        check("h1_cap4_same_log_not_counted", AM.relogin_log_attempts("business", time.time(), root=e.d) == 0
+              and EA.external_login_ts("business", time.time(), 6, e.d) == 0.0)
+    finally:
+        os.environ.pop("TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H", None)
+    src_am = (ROOT / "tools" / "ops" / "all_members.py").read_text(encoding="utf-8")
+    bat_h = (ROOT / "run_bot_with_nightly_restart.bat").read_text(encoding="utf-8", errors="replace")
+    check("h1_docs_say_0_is_accounting_off", "0 = untyped accounting OFF" in src_am and "0 = untyped accounting OFF" in bat_h
+          and "no untyped page-open after the first" not in bat_h)
+
+    # ---- H2: untyped = password not submitted AND email not typed ----
+    os.environ["TARGET_ALLMEMBER_MAX_ATTEMPTS"] = "1"
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {})
+    f = Fake(e, {"business": ["email_only"]})
+    v, _, msgs = run_repair(e, f)
+    st = _hst()
+    check("h2_email_only_is_typed", not st.get(AM.UNTYPED_KEY) and len((st.get(AM.ATTEMPTS_KEY) or {}).get("business", [])) == 1
+          and st.get("last_forced_login", {}).get("business"), st)
+    check("h2_email_only_message_exact", any("the email was typed but the login never reached the password step" in m
+                                              and "counts as a typed attempt" in m for m in msgs)
+          and not any("nothing typed" in m for m in msgs), msgs)
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {})
+    f = Fake(e, {"business": ["old_fx0"]})
+    v, _, msgs = run_repair(e, f)
+    st = _hst()
+    check("h2_line_without_username_typed_is_typed", not st.get(AM.UNTYPED_KEY)
+          and len((st.get(AM.ATTEMPTS_KEY) or {}).get("business", [])) == 1, st)
+    os.environ.pop("TARGET_ALLMEMBER_MAX_ATTEMPTS")
+    check("h2_result_from_output", AM.result_from_output("[RESULT] a: FX-1210 actual typed attempts=0 username_typed=0 kind=stall") == (0, 0)
+          and AM.result_from_output("[RESULT] a: FX-1210 actual typed attempts=0 username_typed=1 kind=stall") == (0, 1)
+          and AM.result_from_output("[RESULT] a: FX-1210 actual typed attempts=0 kind=stall") == (0, None)
+          and AM.result_from_output("x") == (None, None))
+    e = Env(("member", "guest", "member"))
+    t0 = time.time() - 900
+
+    def _hlog(lines):
+        (e.d / "logs" / "relogin.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _hlog([f"{_hiso(t0)} [ACCOUNT] business: attempt 1/3",
+           f"{_hiso(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=1 kind=stall"])
+    check("h2_log_email_only_counts_typed", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1
+          and EA.external_login_ts("business", time.time(), 6, e.d) > 0)
+    _hlog([f"{_hiso(t0)} [ACCOUNT] business: attempt 1/3",
+           f"{_hiso(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 kind=stall"])
+    check("h2_log_line_without_username_typed_counts_typed", AM.relogin_log_attempts("business", time.time(), root=e.d) == 1)
+    _hlog([f"{_hiso(t0)} [ACCOUNT] business: attempt 1/3",
+           f"{_hiso(t0 + 30)} [RESULT] business: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h2_log_both_zero_still_untyped", AM.relogin_log_attempts("business", time.time(), root=e.d) == 0)
+
+    # ---- H3: signout-incomplete is information; px there ends the attempt; _kind_from decides from rc first ----
+    check("h3_kind_from_rc1_ignores_text", AM._kind_from(1, "[LOGIN] FAILKIND signout-incomplete=needs_code\n") == "")
+    check("h3_kind_from_rc124_skips_signout_incomplete",
+          AM._kind_from(124, "[LOGIN] FAILKIND signout-incomplete=px_wall\n[LOGIN] FAILKIND post-password=stall\n") == ""
+          and AM._kind_from(124, "[LOGIN] FAILKIND signout-incomplete=needs_code\n") == ""
+          and AM._kind_from(124, "[LOGIN] FAILKIND post-password=needs_code\n") == "needs_code"
+          and AM._kind_from(None, "[LOGIN] FAILKIND post-password=px_wall\n") == "px_wall")
+    check("h3_kind_from_rc5_rc4_unchanged", AM._kind_from(5, "") == "px_wall" and AM._kind_from(4, "") == "needs_code")
+
+    import importlib.util as _hiu
+    _hspec = _hiu.spec_from_file_location("relogin_one_h3", str(ROOT / "relogin_one.py"))
+    RH = _hiu.module_from_spec(_hspec)       # a FRESH copy: the d8 block above leaves R8.relogin_account faked
+    _hspec.loader.exec_module(RH)
+    _h_saved = (RH.ROOT, RH._LOGFILE, RH._clear_boot_skip, RH._write_session, RH._export_cookies, RH.build_identity,
+                RH.apply_identity, RH._find_input, _hio.sleep, sys.modules.get("src.session.fp_chromium"))
+    import zendriver as _huc
+    _h_saved_uc = (_huc.start, _huc.Config)
+    _h_tmp = Path(tempfile.mkdtemp(prefix="allm_h3_"))
+    _fp = _htypes.ModuleType("src.session.fp_chromium")
+    _fp.login_overrides = lambda acc_id, tz=None: (None, [])
+    _fp.login_profile_dir = lambda base, acc_id=None: base
+    _real_hsleep = _hio.sleep
+
+    async def _hns(*a, **k):
+        await _real_hsleep(0)
+
+    async def _hexp(tab):
+        return []
+
+    async def _hai(tab, ident):
+        return None
+
+    class _HEl:
+        def __init__(self, tab, kind):
+            self.tab, self.kind = tab, kind
+
+        async def click(self):
+            pass
+
+        async def send_keys(self, ch):
+            self.tab.typed[self.kind] = self.tab.typed.get(self.kind, "") + ch
+
+    class _HTab:
+        """username -> password -> submitted. seq = successive /account loads (True = still sessioned)."""
+        def __init__(self, seq, infos, login_page="form"):
+            self.seq, self.infos, self.login_page = list(seq), list(infos), login_page
+            self.url, self.state, self.typed, self.calls, self.browser = "", "none", {}, [], None
+
+        async def get(self, u):
+            self.calls.append(("get", u))
+            if u.endswith("/account"):
+                stay = self.seq.pop(0) if self.seq else False
+                self.url = "https://www.target.com/account" if stay else "https://www.target.com/login?client_id=x"
+            elif "/login" in u:
+                self.url = u
+                self.state = "username" if self.login_page == "form" else "none"
+            else:
+                self.url = u
+
+        async def evaluate(self, js, *a, **k):
+            if "cookieNames" in js:
+                return self.infos.pop(0) if self.infos else _H_STALL
+            if "location.href" in js:
+                return self.url
+            if "requestSubmit" in js:
+                if self.state == "username":
+                    self.state = "password"
+                elif self.state == "password":
+                    self.state = "submitted"
+                return True
+            if "button[type=submit]" in js and "disabled" in js:
+                return True
+            if "keepMeSignedIn" in js:
+                return "checked"
+            if "innerText" in js and "otp" in js:
+                return {"text": "Something went wrong. Please try again.", "title": "Target", "px": False, "otp": False}
+            return None
+
+        async def send(self, cmd):
+            d = next(cmd)
+            return [] if d.get("method") == "Storage.getCookies" else None
+
+        async def select(self, sel, timeout=1):
+            return None
+
+        async def save_screenshot(self, path):
+            return None
+
+    async def _hfind(tab, selectors, timeout=4):
+        sj = " ".join(selectors)
+        if "password" in sj and "username" not in sj:
+            return _HEl(tab, "password") if tab.state == "password" else None
+        if tab.state == "username":
+            return _HEl(tab, "username")
+        return None
+
+    class _HBrowser:
+        def __init__(self, tab):
+            self.tabs = [tab]
+            tab.browser = self
+
+        async def stop(self):
+            pass
+
+    def _h_info(text, px=False, otp=False):
+        return {"url": "https://www.target.com/account", "title": "Target", "alerts": [], "headings": [], "inputs": [],
+                "buttons": [], "px": px, "otp": otp, "pxEl": 0, "pxFrame": 0, "frames": 0, "ready": "complete",
+                "bodyLen": len(text), "cookieNames": [], "cookieNameless": 0, "text": text}
+    _H_STALL = _h_info("Hi, Eric. Account Orders")
+    _H_CODE = _h_info("We sent a verification code to your phone. Enter the code")
+    _H_PX = _h_info("Press & Hold to confirm you are a human", px=True)
+
+    def _h_run(tab, env):
+        for k in ("RELOGIN_SIGNOUT_HARD", "TARGET_LOGIN_CLASSIFY", "RELOGIN_MAX_ATTEMPTS"):
+            os.environ.pop(k, None)
+        os.environ.update(env)
+        RH._FAIL_KIND.clear()
+        if RH._LOGFILE.exists():
+            RH._LOGFILE.unlink()
+
+        async def _start(cfg):
+            return _HBrowser(tab)
+        _huc.start = _start
+        _huc.Config = lambda **kw: _htypes.SimpleNamespace(**kw)
+        acc = {"account_id": "primary", "username": "someone@example.invalid", "password": "Pw-secret-123",
+               "profile_dir": "prof", "session_path": "target.json", "timezone": "America/Chicago", "proxy_url": ""}
+        ok = _hio.run(RH.relogin_account(acc, force=True))
+        rc = 0 if ok else ({"needs_code": 4, "px_wall": 5}.get(next(iter(RH._FAIL_KIND.values())), 1) if RH._FAIL_KIND else 1)
+        out = "\n".join(ln.split(" ", 1)[1] for ln in RH._LOGFILE.read_text(encoding="utf-8").splitlines())
+        return ok, rc, out
+
+    try:
+        sys.modules["src.session.fp_chromium"] = _fp
+        RH.ROOT, RH._LOGFILE = _h_tmp, _h_tmp / "relogin.log"
+        RH._clear_boot_skip = lambda a: None
+        RH._write_session = lambda p, c, i: None
+        RH._export_cookies = _hexp
+        RH.build_identity = lambda acc_id, timezone=None: {"timezone": "America/Chicago", "account_id": acc_id}
+        RH.apply_identity = _hai
+        RH._find_input = _hfind
+        _hio.sleep = _hns
+        GATE_H = {"RELOGIN_SIGNOUT_HARD": "1", "TARGET_LOGIN_CLASSIFY": "1", "RELOGIN_MAX_ATTEMPTS": "1"}
+        # (a) px at signout-incomplete, classify on: nothing typed, no login page opened, exit 5, FX line says px_wall
+        t_px = _HTab([True, True, False], [_H_PX])
+        ok, rc, out = _h_run(t_px, GATE_H)
+        check("h3_px_at_signout_incomplete_ends_attempt_rc5", ok is False and rc == 5 and not t_px.typed
+              and not any(c[0] == "get" and "/login" in c[1] for c in t_px.calls)
+              and "FX-1210 actual typed attempts=0 username_typed=0 kind=px_wall" in out, (rc, t_px.typed, out[-600:]))
+        check("h3_px_at_signout_incomplete_gate_reads_px", AM._kind_from(rc, out) == "px_wall"
+              and "FAILKIND signout-incomplete" not in out and "[STALL] signout-incomplete kind=px_wall" in out, out[-600:])
+        # (b) classify OFF: behaves as today -- proceeds to login() and types
+        t_px0 = _HTab([True, True, False], [_H_PX])
+        ok, rc, out = _h_run(t_px0, {"RELOGIN_SIGNOUT_HARD": "1", "RELOGIN_MAX_ATTEMPTS": "1"})
+        check("h3_px_classify_off_proceeds_to_login", "username" in t_px0.typed and "FAILKIND" not in out, (t_px0.typed, out[-400:]))
+        # (c) needs_code at signout-incomplete, then an ordinary typed failure: info only, never a verdict
+        t_c = _HTab([True, True, False], [_H_CODE])
+        ok, rc, out = _h_run(t_c, GATE_H)
+        check("h3_needs_code_at_signout_incomplete_is_info_only", ok is False and rc == 1 and "password" in t_c.typed
+              and AM._kind_from(rc, out) == "" and "FAILKIND signout-incomplete" not in out
+              and "[STALL] signout-incomplete kind=needs_code" in out, (rc, out[-600:]))
+        # (d) same text, but pretend the run was killed (rc 124): the signout-incomplete line still gives no verdict
+        check("h3_killed_run_signout_incomplete_text_no_verdict", AM._kind_from(124, out) == "", out[-300:])
+
+        # (e) a real post-password code page after a clean sign-out is still rc 4
+        class _HTabCode(_HTab):
+            async def evaluate(self, js, *a, **k):
+                if "innerText" in js and "otp" in js:
+                    return {"text": "Enter the code we sent", "title": "Target", "px": False, "otp": True}
+                return await super().evaluate(js, *a, **k)
+        t_e = _HTabCode([False, False], [])
+        ok, rc, out = _h_run(t_e, GATE_H)
+        check("h3_real_post_password_code_still_rc4", rc == 4 and AM._kind_from(rc, out) == "needs_code", (rc, out[-400:]))
+    finally:
+        (RH.ROOT, RH._LOGFILE, RH._clear_boot_skip, RH._write_session, RH._export_cookies, RH.build_identity,
+         RH.apply_identity, RH._find_input, _hio.sleep, _fpm) = _h_saved
+        if _fpm is None:
+            sys.modules.pop("src.session.fp_chromium", None)
+        else:
+            sys.modules["src.session.fp_chromium"] = _fpm
+        _huc.start, _huc.Config = _h_saved_uc
+        for _k in ("RELOGIN_SIGNOUT_HARD", "TARGET_LOGIN_CLASSIFY", "RELOGIN_MAX_ATTEMPTS"):
+            os.environ.pop(_k, None)
+
+    # ---- H4: arming truthfulness (comments) ----
+    man_h = (ROOT / "tests" / "test_armed_manifest_1018.py").read_text(encoding="utf-8")
+    check("h4_bat_comment_true", "from ensure_armed.LOGIN_ENV" not in bat_h
+          and "deliberately not in ensure_armed.LOGIN_ENV" in bat_h and "ensure_armed's scheduled forced logins" in bat_h)
+    check("h4_manifest_comment_true", "also in ensure_armed.LOGIN_ENV" not in man_h
+          and "ensure_armed's scheduled forced logins do NOT" in man_h)
+    check("h4_not_in_login_env", "RELOGIN_SIGNOUT_HARD" not in EA.LOGIN_ENV)
+
+    # ---- H5: the two new awaits are bounded ----
+    class _T5(_T8Tab):
+        def __init__(self, sessioned, hang):
+            super().__init__(sessioned)
+            self.hang, self.n_ls, self.n_acc = hang, 0, 0
+
+        async def get(self, u):
+            if u.endswith("/account"):
+                self.n_acc += 1
+                if self.hang == "get2" and self.n_acc == 2:
+                    await _hio.Event().wait()
+            await super().get(u)
+
+        async def evaluate(self, js, *a, **k):
+            if "localStorage.clear" in js:
+                self.n_ls += 1
+                if self.hang == "ls2" and self.n_ls == 2:
+                    await _hio.Event().wait()
+            return await super().evaluate(js, *a, **k)
+
+    _real_wf, _h_req = _hio.wait_for, []
+
+    async def _scaled_wf(c, timeout=None):
+        _h_req.append(timeout)
+        return await _real_wf(c, timeout=(timeout or 0) / 1000.0)
+    R8._LOGFILE = Path(tempfile.mkdtemp(prefix="allm_h5_")) / "relogin.log"
+    _rs5, _re5 = _hio.sleep, R8._export_cookies
+
+    async def _ns5(*a, **k):
+        return None
+
+    async def _ne5(tab):
+        return []
+    _hio.sleep, R8._export_cookies = _ns5, _ne5
+    os.environ["RELOGIN_SIGNOUT_HARD"] = "1"
+    try:
+        for hang, want_t in (("ls2", 8), ("get2", 20)):
+            _h_req.clear()
+            _hio.wait_for = _scaled_wf
+            try:
+                r5 = _hio.run(_real_wf(R8.full_signout(_T5([True, True], hang)), timeout=5))
+                done = True
+            except _hio.TimeoutError:
+                r5, done = None, False
+            finally:
+                _hio.wait_for = _real_wf
+            if hang == "ls2":
+                check("h5_localstorage_clear_bounded_8s", done and want_t in _h_req and r5 is False and R8._SIGNOUT_INCOMPLETE is True, (done, _h_req, r5))
+            else:
+                txt5 = R8._LOGFILE.read_text(encoding="utf-8")
+                check("h5_second_account_get_bounded_20s_degrades_to_still_has_session",
+                      done and want_t in _h_req and r5 is False and R8._SIGNOUT_INCOMPLETE is True
+                      and "STILL HAS SESSION" in txt5.splitlines()[-1] and "nav=timeout" in txt5.splitlines()[-1], (done, _h_req, r5, txt5[-300:]))
+    finally:
+        _hio.wait_for = _real_wf
+        _hio.sleep, R8._export_cookies = _rs5, _re5
+        os.environ.pop("RELOGIN_SIGNOUT_HARD", None)
+
+    # ---- H6: relogin.log call identity ----
+    e = Env(("member", "guest", "member"))
+    t0 = time.time() - 3600
+
+    def _hlog6(lines):
+        (e.d / "logs" / "relogin.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    A6 = [f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3", f"{_hiso(t0 + 40)} [ACCOUNT] primary: attempt 2/3",
+          f"{_hiso(t0 + 80)} [ACCOUNT] primary: attempt 3/3",
+          f"{_hiso(t0 + 120)} [RESULT] primary: NOT logged in X (after 3 attempts)"]
+    B_FX = f"{_hiso(t0 + 1840)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"
+    _hlog6(A6 + [B_FX])
+    check("h6_lost_attempt_line_does_not_zero_earlier_call", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 3,
+          AM.relogin_log_attempts("primary", time.time(), root=e.d))
+    _hlog6(A6 + [f"{_hiso(t0 + 1800)} [ACCOUNT] primary: attempt 1/3", B_FX])
+    check("h6_intact_untyped_call_after_typed_call", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 3)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 100)} [ACCOUNT] === primary | pri***@example.invalid | profile=x",
+            f"{_hiso(t0 + 130)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_account_header_closes_group", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 1)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 20)} [ACCOUNT] === business | bus***@example.invalid | profile=x",
+            f"{_hiso(t0 + 30)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_other_account_header_does_not_close", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 0)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 20)} [RESULT] primary: NOT logged in X (after 3 attempts)",
+            f"{_hiso(t0 + 20)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_fx_right_after_non_fx_result_pairs", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 0)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 20)} [RESULT] primary: LOGGED IN ok",
+            f"{_hiso(t0 + 25)} [SAVE] primary: saved",
+            f"{_hiso(t0 + 60)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_non_fx_result_closes_group", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 1)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 699)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    a_ok = AM.relogin_log_attempts("primary", time.time(), root=e.d) == 0
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 701)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_700s_pairing_window", a_ok and AM.relogin_log_attempts("primary", time.time(), root=e.d) == 1)
+    _hlog6([f"{_hiso(t0 + 5)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_orphan_fx_ignored", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 0
+          and EA.relogin_groups(e.d / "logs" / "relogin.log", "primary") == [])
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            f"{_hiso(t0 + 20)} [RESULT] primary: NOT logged in X",
+            f"{_hiso(t0 + 900)} [RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_stale_fx_after_non_fx_result_not_paired", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 1)
+    _hlog6([f"{_hiso(t0)} [ACCOUNT] primary: attempt 1/3",
+            "[RESULT] primary: FX-1210 actual typed attempts=0 username_typed=0 kind=stall"])
+    check("h6_unparsable_timestamp_stays_typed", AM.relogin_log_attempts("primary", time.time(), root=e.d) == 1)
+
+    # ---- H7: record_untyped restores the stamp only when it is still this attempt's own, prior read under the lock ----
+    os.environ["TARGET_ALLMEMBER_MAX_ATTEMPTS"] = "1"
+    for P in (0.0, time.time() - 5 * 3600):
+        e = Env(("member", "guest", "member"))
+        EA.save_json(EA.STATE, {"last_forced_login": {"business": P}} if P else {})
+        real_ac, fired, E7 = AM.attempt_count, {"n": 0}, {}
+
+        def _ac(state, acct, now, window_h=AM.WINDOW_H, ext_root=None):
+            if fired["n"] == 0:
+                fired["n"] = 1
+                E7["t"] = now - 2.0
+                E7["r"] = EA.persist_stamp(acct, E7["t"], gap_h=None)
+            return real_ac(state, acct, now, window_h, ext_root)
+        AM.attempt_count = _ac
+        try:
+            f = Fake(e, {"business": ["untyped"]})
+            v, _, msgs = run_repair(e, f)
+        finally:
+            AM.attempt_count = real_ac
+        lf = (_hst().get("last_forced_login") or {}).get("business")
+        check(f"h7_toctou_stamp_written_between_is_kept_P{'0' if not P else '5h'}",
+              E7.get("r") == "ok" and lf is not None and abs(lf - E7["t"]) < 1e-6, (E7, lf))
+    os.environ.pop("TARGET_ALLMEMBER_MAX_ATTEMPTS")
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {})
+    t7 = time.time()
+    po = {}
+    check("h7_persist_attempt_ok", AM.persist_attempt("business", t7, cap=2, ext_root=e.d, prior_out=po) == "ok" and po.get("prior_stamp") == 0.0, po)
+    AM.PRIOR_STAMP[("business", t7)] = po["prior_stamp"]
+    later = t7 + 1.5
+    EA.persist_stamp("business", later, gap_h=None)
+    check("h7_record_untyped_ok", AM.record_untyped("business", t7) is True)
+    st = _hst()
+    check("h7_later_stamp_not_rolled_back", abs(st["last_forced_login"]["business"] - later) < 1e-6
+          and st[AM.UNTYPED_KEY]["business"] == [t7] and not [x for x in st[AM.ATTEMPTS_KEY]["business"] if abs(x - t7) < 1e-6], st)
+    e = Env(("member", "guest", "member"))
+    P7 = time.time() - 4 * 3600
+    EA.save_json(EA.STATE, {"last_forced_login": {"business": P7}})
+    t7 = time.time()
+    po = {}
+    AM.persist_attempt("business", t7, cap=2, ext_root=e.d, prior_out=po)
+    AM.PRIOR_STAMP[("business", t7)] = po["prior_stamp"]
+    AM.record_untyped("business", t7)
+    check("h7_own_stamp_rolled_back_to_prior", abs(_hst()["last_forced_login"]["business"] - P7) < 1e-6 and abs(po["prior_stamp"] - P7) < 1e-6)
+    check("h7_no_unlocked_prior_read", "prior_stamp = float(ea._stamps(state)" not in src_am)
+
+    # ---- H8: malformed all_member_untyped = cap reached ----
+    for i, bad in enumerate(({"business": ["a", "b", "c", "d", "e"]}, {"business": "xxxxx"}, ["not a dict"], {"business": {"1": 1}},
+                             {"business": [1, None]}, {"business": [True]}, {"business": 7})):
+        e = Env(("member", "guest", "member"))
+        EA.save_json(EA.STATE, {AM.UNTYPED_KEY: bad})
+        f = Fake(e, {"business": ["ok"]})
+        v, _, msgs = run_repair(e, f)
+        check(f"h8_malformed_fails_closed_{i}", f.calls == [] and v["business"] == "login_failed"
+              and any("untyped record malformed" in m and "fail closed" in m for m in msgs), (bad, f.calls, v, msgs))
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: {"alt-1": "garbage", "business": [time.time() - 100]}})
+    f = Fake(e, {"business": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    check("h8_other_accounts_garbage_and_valid_record_ok", len(f.calls) == 1 and v["business"] == "member", (f.calls, msgs))
+    os.environ["TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H"] = "0"
+    e = Env(("member", "guest", "member"))
+    EA.save_json(EA.STATE, {AM.UNTYPED_KEY: ["not a dict"]})
+    f = Fake(e, {"business": ["ok"]})
+    v, _, msgs = run_repair(e, f)
+    os.environ.pop("TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H")
+    check("h8_cap0_ignores_the_record", len(f.calls) == 1 and v["business"] == "member", (f.calls, msgs))
+
+    # ---- H9: probe cookie names only from entries with '=' ; count of nameless ----
+    src9 = (ROOT / "relogin_one.py").read_text(encoding="utf-8")
+    m9 = _hre.search(r"(cookieNames: \(\(\) => .*?\)\(\)),\n\s*(cookieNameless: \(\(\) => .*?\)\(\)),", src9)
+    check("h9_js_found", bool(m9))
+    node = None
+    for cand in ("node", r"C:\Program Files\nodejs\node.exe"):
+        try:
+            if _hsub.run([cand, "-v"], capture_output=True, timeout=10).returncode == 0:
+                node = cand
+                break
+        except Exception:
+            pass
+    if m9 and node:
+        js = ("const document={cookie:'login-session=abc; novalue; =x; px_foo=1; other=2; sessionless;  '};"
+              "const o={" + m9.group(1) + "," + m9.group(2) + "}; console.log(JSON.stringify(o));")
+        r9 = _hsub.run([node, "-e", js], capture_output=True, text=True, timeout=20)
+        o9 = json.loads(r9.stdout.strip() or "{}")
+        check("h9_names_only_from_entries_with_equals", o9.get("cookieNames") == ["login-session", "px_foo"]
+              and o9.get("cookieNameless") == 3, (r9.stdout, r9.stderr[:200]))
+    else:
+        check("h9_node_missing_source_check_only", "indexOf('=') > 0" in src9 and "cookieNameless" in src9)
+    R8._LOGFILE = Path(tempfile.mkdtemp(prefix="allm_h9_")) / "relogin.log"
+
+    class _T9(_T8Tab):
+        async def evaluate(self, js, *a, **k):
+            if "cookieNames" in js:
+                return {"url": "https://x/", "title": "t", "alerts": [], "headings": [], "inputs": [], "buttons": [], "px": False,
+                        "cookieNames": ["login-session"], "cookieNameless": 2, "text": "hi"}
+            return None
+
+        async def save_screenshot(self, p):
+            return None
+    _hio.run(R8._stall_probe(_T9([True]), "signout-incomplete"))
+    txt9 = R8._LOGFILE.read_text(encoding="utf-8")
+    check("h9_probe_logs_nameless_count", "cookie_nameless=2" in txt9 and "cookie_names(non-HttpOnly, filtered)=['login-session']" in txt9, txt9)
+    check("h9_probe_signout_incomplete_tag_not_failkind", "FAILKIND" not in txt9 and "[STALL] signout-incomplete kind=stall" in txt9, txt9)
 
     print(f"\n===== ALLMEMBER 1210: {len(PASSED)} passed, {len(FAILED)} failed =====")
     if FAILED:

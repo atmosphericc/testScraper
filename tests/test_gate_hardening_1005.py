@@ -422,7 +422,7 @@ def test_bootskip_relogin_and_app():
     check("relogin_validate_first_does_not_clear", "_clear_boot_skip" not in src[src.rfind("if not force and", 0, i_val):i_val_ret])
     check("relogin_manual_clears_only_real_login", "if force or not _was_in:\n                    _clear_boot_skip(acc_id)" in src)
     i_auto = src.find("'NOT logged in ❌ (after 3 attempts)'")
-    check("relogin_scripted_success_clears", "_clear_boot_skip(acc_id)" in src[i_auto:i_auto + 600])
+    check("relogin_scripted_success_clears", "_clear_boot_skip(acc_id)" in src[i_auto:i_auto + 1200])  # 12-13: window widened, the FX-1210 result line now sits in between
     app = (ROOT / "app.py").read_text(encoding="utf-8").replace(chr(13) + chr(10), chr(10))
     i87 = app.find("[SYSTEM] Exiting with code 87")
     i_rec = app.find("boot_skip_note_probe_failure(", i87)

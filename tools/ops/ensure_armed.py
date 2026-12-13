@@ -130,7 +130,7 @@ def save_json(p: Path, data) -> None:
         pass
 
 
-_GATE_OWNED_KEYS = ("all_member_px_wall", "all_member_needs_code", "all_member_attempts")
+_GATE_OWNED_KEYS = ("all_member_px_wall", "all_member_needs_code", "all_member_attempts", "all_member_untyped")
 
 
 def save_state_preserving(state: dict) -> None:
@@ -393,6 +393,96 @@ def state_stamp_writable() -> bool:
         return False
 
 
+def untyped_cap() -> int:
+    """TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H (default 4, 0..12; unparsable = 4). 0 = untyped accounting OFF: every
+    attempt counts against the typed cap exactly as before 12-13 (no untyped list, no FX-line exemption)."""
+    try:
+        v = float(str(os.environ.get("TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H", 4)).strip())
+    except Exception:
+        v = 4.0
+    return int(min(12, max(0, v)))
+
+
+_RELOGIN_CALL_MAX_S = 700.0      # relogin_one's deadman is 600 s: a result line this much newer than a group's first
+                                 # attempt line cannot belong to it
+_RELOGIN_FX_GAP_S = 60.0         # an FX line belongs to the non-FX [RESULT] line only if it follows within this
+
+
+def relogin_groups(path, acct: str, untyped_on: bool | None = None) -> list:
+    """Parse logs/relogin.log into one group per relogin_one call for `acct`:
+    {"lines": [(ts_or_None, N), ...] the "[ACCOUNT] acct: attempt N/3" lines, "typed": K | None,
+     "user": U | None, "untyped": bool, "count": int}.
+    The call's "[RESULT] acct: FX-1210 actual typed attempts=K [username_typed=U]" line pairs with the open group.
+    UNTYPED = K == 0 AND U == 0 (12-13: nothing at all was typed; a line without username_typed= is a typed one).
+    `count` = attempts that count against the typed cap: 0 for an untyped group, max(K, U) lines when the FX line
+    carries U, K lines for an old-format line with K > 0, every line otherwise (no FX line = the conservative default).
+    untyped_on=False (TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=0) ignores FX lines: every line counts.
+    Call identity (12-13 verifier): a group is closed by a new "attempt 1/3", by that account's "[ACCOUNT] === acct |"
+    header, and by any non-FX "[RESULT] acct:" line (an FX line may follow it immediately and pairs). An FX line pairs
+    only with an open group whose first attempt line is <= 700 s older (both timestamps must parse); an FX line with no
+    open group is ignored. RAISES when the file cannot be read (callers decide whether to fail closed)."""
+    on = untyped_cap() > 0 if untyped_on is None else bool(untyped_on)
+    a = re.escape(acct)
+    rx_att = re.compile(rf"\[ACCOUNT\] {a}: attempt (\d+)/3")
+    rx_hdr = re.compile(rf"\[ACCOUNT\] === {a} \|")
+    rx_fx = re.compile(rf"\[RESULT\] {a}: FX-1210 actual typed attempts=(\d+)(?: username_typed=(\d+))?")
+    rx_res = re.compile(rf"\[RESULT\] {a}:")
+    groups, cur = [], None
+    res_ts = None            # set right after a non-FX result line: the very next line may be its FX line
+
+    def fin(g):
+        k, u, n = g["typed"], g["user"], len(g["lines"])
+        g["untyped"] = bool(on and k == 0 and u == 0)
+        if not on or k is None:
+            g["count"] = n
+        elif g["untyped"]:
+            g["count"] = 0
+        elif u is not None:
+            g["count"] = min(n, max(k, u))
+        else:
+            g["count"] = n if k == 0 else min(n, k)
+
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            pending, res_ts = res_ts, None
+            m = rx_fx.search(ln)
+            if pending is not None and not m:
+                cur = None           # the non-FX result line closed the call and no FX line followed it
+            if m:
+                ok = False
+                if cur is not None:
+                    t_fx, t_first = _parse_ts(ln), cur["lines"][0][0] if cur["lines"] else None
+                    if pending is not None:          # directly after the call's own non-FX result line
+                        ok = (pending is not False and t_fx is not None and 0 <= t_fx - pending <= _RELOGIN_FX_GAP_S
+                              and t_first is not None and 0 <= t_fx - t_first <= _RELOGIN_CALL_MAX_S)
+                    else:
+                        ok = (t_fx is not None and t_first is not None and 0 <= t_fx - t_first <= _RELOGIN_CALL_MAX_S)
+                    if ok:
+                        cur["typed"] = int(m.group(1))
+                        cur["user"] = int(m.group(2)) if m.group(2) is not None else None
+                    cur = None
+                continue
+            if rx_hdr.search(ln):
+                cur = None
+                continue
+            m = rx_att.search(ln)
+            if m:
+                n = int(m.group(1))
+                if cur is None or n == 1:
+                    cur = {"lines": [], "typed": None, "user": None, "untyped": False, "count": 0}
+                    groups.append(cur)
+                cur["lines"].append((_parse_ts(ln), n))
+                continue
+            if rx_res.search(ln):
+                if cur is not None:
+                    t = _parse_ts(ln)
+                    res_ts = t if t is not None else False
+                continue
+    for g in groups:
+        fin(g)
+    return groups
+
+
 def external_login_ts(acct: str, now: float, gap_h: float, root: Path | None = None) -> float:
     """Epoch of the newest "[ACCOUNT] <acct>: attempt 1/3" line in logs/relogin.log that lies inside the
     gap window (a forced / typed login that happened outside ensure_armed: pre-drop, hand login ...),
@@ -402,14 +492,13 @@ def external_login_ts(acct: str, now: float, gap_h: float, root: Path | None = N
         p = root / "logs" / "relogin.log"
         if not p.exists():
             return 0.0
-        rx = re.compile(rf"\[ACCOUNT\] {re.escape(acct)}: attempt 1/3")
         best = 0.0
-        with open(p, encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                if "attempt 1/3" in ln and rx.search(ln):
-                    ts = _parse_ts(ln)
-                    if ts is not None and now - gap_h * 3600 <= ts <= now + 60.0:
-                        best = max(best, ts)
+        for g in relogin_groups(p, acct):
+            if g["untyped"]:
+                continue        # 12-13: a relogin_one call that typed NOTHING (no email, no password) is not a typed login
+            for ts, n in g["lines"]:
+                if n == 1 and ts is not None and now - gap_h * 3600 <= ts <= now + 60.0:
+                    best = max(best, ts)
         return best
     except Exception as e:
         log(f"[LOGIN] {acct}: relogin.log attempt scan failed: {e!r}")

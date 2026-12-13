@@ -74,11 +74,13 @@ MANIFEST_ARMED = {
     "TARGET_START_ALL_MEMBERS": "warn",
     "TARGET_ALLMEMBER_MAX_ATTEMPTS": "2",
     "TARGET_ALLMEMBER_CAP_PER_6H": "2",
+    "TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H": "4",
     "TARGET_ALLMEMBER_RETRY_DELAY_S": "120",
     "TARGET_ALLMEMBER_BUDGET_S": "720",
     "TARGET_ALLMEMBER_PX_HOLD_S": "1800",
     "TARGET_ALLMEMBER_CLEAR_SKIP": "1",
     "TARGET_ALLMEMBER_BOOT_LINE": "1",
+    "RELOGIN_SIGNOUT_HARD": "1",  # ARMED 2026-12-13 (FX-1213-SIGNOUT): escalating sign-out + signout-incomplete probe; the gate's forced logins and the wrapper's own passes get it; ensure_armed's scheduled forced logins do NOT (deliberately not in LOGIN_ENV until the hard clear is seen to work live). Kill: 0.
     "TARGET_ALLMEMBER_REQUIRE_WAIT_S": "300",
     "TARGET_ALLMEMBER_REQUIRE_MAX_WAITS": "36",
     "TARGET_TOKEN_KEEPFRESH": "0",

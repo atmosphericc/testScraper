@@ -1904,6 +1904,22 @@ REM ---------------------------------------------------------------------------
 set TARGET_START_ALL_MEMBERS=warn
 set TARGET_ALLMEMBER_MAX_ATTEMPTS=2
 set TARGET_ALLMEMBER_CAP_PER_6H=2
+REM  TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=4 (2026-12-13): a relogin_one call that logs "typed attempts=0 username_typed=0" (nothing
+REM  typed at all: the login page never offered the username field) does not use the 2-per-6h typed cap; it is bounded on its own
+REM  at this many page-opens per account per 6 h (state\ensure_armed.json all_member_untyped). An attempt that typed the email
+REM  but never reached the password step counts as a typed attempt. A malformed all_member_untyped record = cap reached (fail
+REM  closed). 0 = untyped accounting OFF: every attempt counts against the typed cap exactly as before 12-13 (it is NOT a gate
+REM  kill; TARGET_START_ALL_MEMBERS=0 is).
+set TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=4
+REM  FX-1213-SIGNOUT (2026-12-13): RELOGIN_SIGNOUT_HARD=1 makes relogin_one.py full_signout escalate once when /account still
+REM  has a session after the first clear (storage.clear_data_for_origin x4 + network/storage cookie clears, re-verify), logs
+REM  href + sut in the verify line, and probes the page ("signout-incomplete") before the username search. WHY: relogin.log,
+REM  after "verify -> SIGNED OUT" the username field was NOT found in 0 of 173 cycles; after "STILL HAS SESSION" in 17 of 21
+REM  resolved cycles (13/14 landing on /, 4/7 on /account); 12-13 13:20 and 13:23 primary failed twice that way, nothing typed.
+REM  The gate's forced logins (all_members.py sets it in their env) and the wrapper's own relogin passes (these set lines) get it.
+REM  ensure_armed's scheduled forced logins (23:15 / 01:30 / exit-87) do NOT: it is deliberately not in ensure_armed.LOGIN_ENV
+REM  (scheduled-task runs have it OFF) until the hard clear has been seen to work live. Kill: 0.
+set RELOGIN_SIGNOUT_HARD=1
 set TARGET_ALLMEMBER_RETRY_DELAY_S=120
 REM  TARGET_ALLMEMBER_BUDGET_S=720 (2026-12-10 verifier follow-up): gate time per wrapper START, shared by its
 REM  phases (start or exit87, then dead; the dead phase spends only what the gate has left, state\all_member_budget.json,

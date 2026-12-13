@@ -23,6 +23,14 @@ Flags (default OFF in code; the bat arms them):
   TARGET_ALLMEMBER_MAX_ATTEMPTS=2    typed forced logins per account per wrapper start
   TARGET_ALLMEMBER_CAP_PER_6H=2      typed forced logins per account per 6 h, ensure_armed's own
                                      stamp (state/ensure_armed.json last_forced_login) counts as one
+  TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=4  an attempt whose relogin_one output says `typed attempts=0 username_typed=0`
+                                     (NOTHING was typed: not the email, not the password) does NOT consume the typed cap
+                                     above; it is bounded on its own: at most this many page-opens per account per 6 h
+                                     (state/ensure_armed.json all_member_untyped). An attempt that typed the email but
+                                     never reached the password step IS a typed attempt. A malformed all_member_untyped
+                                     record = cap reached (fail closed). 0 = untyped accounting OFF: every attempt counts
+                                     against the typed cap exactly as before 12-13 (it is NOT a kill switch for the gate:
+                                     TARGET_START_ALL_MEMBERS=0 is). Default 4 in code; the bat arms 4.
   TARGET_ALLMEMBER_RETRY_DELAY_S=120 spacing between rounds;  TARGET_ALLMEMBER_STAGGER_S=8 between accounts
   TARGET_ALLMEMBER_CLEAR_SKIP=1      clear a verified-member account's boot-skip entry (flag-gated)
   TARGET_ALLMEMBER_BOOT_LINE=1       [ALLMEMBER_BOOT] at boot (read by boot_check); also needs the master flag
@@ -42,7 +50,7 @@ Flags (default OFF in code; the bat arms them):
                                      and the 6 h walled-account rule: it owns the helper (ensure_armed.px_hold_s).
                                      A PX / needs_code record the state file will not take (3 tries) goes to the
                                      fallback marker state/all_member_hold.json, read by every check above.
-  NOTE: state\ensure_armed.disable does NOT stop this gate's forced logins (it only governs ensure_armed's own
+  NOTE: state/ensure_armed.disable does NOT stop this gate's forced logins (it only governs ensure_armed's own
         scheduled runs); TARGET_START_ALL_MEMBERS=0 is the switch for the gate.
 
 Exit codes: 0 every enabled account is a member (or the flag is off); 20 not all are.
@@ -85,6 +93,7 @@ import ensure_armed as ea  # noqa: E402  (jar_state / needs_login rules / stamps
 RC_ALL = 0
 RC_NOT_ALL = 20
 ATTEMPTS_KEY = "all_member_attempts"
+UNTYPED_KEY = "all_member_untyped"          # untyped (nothing typed) page-opens: {acct: [epoch, ...]}
 NEEDS_CODE_KEY = "all_member_needs_code"
 PX_KEY = ea.PX_KEY                          # owned by ensure_armed (it honours the hold too)
 BUDGET_FILE = "all_member_budget.json"     # state/: {"started": epoch, "spent": gate seconds this start}
@@ -250,25 +259,24 @@ def recent_attempts(state: dict, acct: str, now: float, window_h: float = WINDOW
     return sorted(t for t in allts if t and t >= now - window_h * 3600)
 
 
-_ATTEMPT_RX = "\\[ACCOUNT\\] {a}: attempt \\d+/3"
-
-
 def relogin_log_attempts(acct: str, now: float, window_h: float = WINDOW_H, root=None) -> int:
-    """Number of "<acct>: attempt N/3" lines (ANY N: one relogin_one call without RELOGIN_MAX_ATTEMPTS types up to
-    3 times) inside the window in logs/relogin.log. Missing file = 0; unparsable / future timestamps count as in
-    window. RAISES when the file exists but cannot be read (the caller fails closed)."""
+    """Number of TYPED attempts for acct inside the window in logs/relogin.log (ANY N: one relogin_one call without
+    RELOGIN_MAX_ATTEMPTS types up to 3 times). Each "<acct>: attempt N/3" line counts, EXCEPT a call whose own
+    "[RESULT] <acct>: FX-1210 actual typed attempts=0 username_typed=0" line follows (12-13: nothing at all was typed)
+    and, for a call whose FX line says K typed, the attempt lines beyond max(K, username_typed). No FX line (old log
+    lines, a success, ensure_armed's logins) = every attempt line counts: the conservative default. With
+    TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H=0 every line counts (pre-12-13). See ensure_armed.relogin_groups for how a result
+    line is paired with its call. Missing file = 0; unparsable / future timestamps count as in window. RAISES when the
+    file exists but cannot be read (the caller fails closed)."""
     root = ea.ROOT if root is None else root
     p = Path(root) / "logs" / "relogin.log"
     if not p.exists():
         return 0
-    rx = re.compile(_ATTEMPT_RX.format(a=re.escape(acct)))
+    cut = now - window_h * 3600
     n = 0
-    with open(p, encoding="utf-8", errors="replace") as f:
-        for ln in f:
-            if "attempt " not in ln or not rx.search(ln):
-                continue
-            ts = ea._parse_ts(ln)
-            if ts is None or ts >= now - window_h * 3600:
+    for g in ea.relogin_groups(p, acct):
+        for ts, _n in g["lines"][:g["count"]]:
+            if ts is None or ts >= cut:
                 n += 1
     return n
 
@@ -287,7 +295,7 @@ def attempt_count(state: dict, acct: str, now: float, window_h: float = WINDOW_H
 
 
 def persist_attempt(acct: str, ts: float, extra_key: str | None = None, cap: int | None = None,
-                    ext_root=None) -> str:
+                    ext_root=None, prior_out: dict | None = None) -> str:
     """Merge one attempt into the state file (under ensure_armed's lock): our list AND the shared
     last_forced_login stamp, so ensure_armed's 6 h rule also sees it. Returns 'ok' / 'blocked' / 'fail'
     (mirrors ensure_armed.persist_stamp):
@@ -316,6 +324,8 @@ def persist_attempt(acct: str, ts: float, extra_key: str | None = None, cap: int
                 prior = float((lf0 or {}).get(acct) or 0) if isinstance(lf0, dict) else 0.0
             except (TypeError, ValueError):
                 prior = 0.0
+            if prior_out is not None:
+                prior_out["prior_stamp"] = prior     # read UNDER the lock: what record_untyped restores (H7)
             if prior and not any(abs(prior - o) <= 420.0 for o in keep):
                 keep.append(prior)       # ensure_armed's stamp is about to be overwritten: keep it counted
             lst[acct] = keep + [ts]
@@ -332,6 +342,108 @@ def persist_attempt(acct: str, ts: float, extra_key: str | None = None, cap: int
             return "ok" if ea.save_json_strict(ea.STATE, cur) else "fail"
     except Exception:
         return "fail"
+
+
+def untyped_recent(state: dict, acct: str, now: float, window_h: float = WINDOW_H) -> list:
+    """Sorted epochs of untyped page-opens for acct inside the window (a future stamp counts as in window)."""
+    d = state.get(UNTYPED_KEY) if isinstance(state, dict) else None
+    out = []
+    if isinstance(d, dict) and isinstance(d.get(acct), list):
+        for v in d[acct]:
+            try:
+                t = float(v)
+            except (TypeError, ValueError):
+                continue
+            if t >= now - window_h * 3600:
+                out.append(t)
+    return sorted(out)
+
+
+def untyped_check(state: dict, acct: str, now: float, window_h: float = WINDOW_H) -> tuple:
+    """(n_recent, malformed_reason | None). A malformed all_member_untyped record (the key is not a dict, this
+    account's value is not a list, or an entry is not a finite number) is reported, not read as 0: the caller treats
+    it as the cap reached (fail closed). An absent key / absent account = 0, fine."""
+    d = state.get(UNTYPED_KEY) if isinstance(state, dict) else None
+    if d is None:
+        return 0, None
+    if not isinstance(d, dict):
+        return 0, f"{UNTYPED_KEY} is a {type(d).__name__}, not a dict"
+    v = d.get(acct)
+    if v is None:
+        return 0, None
+    if not isinstance(v, list):
+        return 0, f"{UNTYPED_KEY}[{acct}] is a {type(v).__name__}, not a list"
+    n = 0
+    for x in v:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or x != x or x in (float("inf"), float("-inf")):
+            return 0, f"{UNTYPED_KEY}[{acct}] has a non-numeric entry ({type(x).__name__})"
+        if x >= now - window_h * 3600:
+            n += 1
+    return n, None
+
+
+def record_untyped(acct: str, ts: float) -> bool:
+    """The login at `ts` typed nothing: under the state lock take it OUT of the typed accounting (our own list) and
+    put it in the untyped list. The shared last_forced_login stamp is rolled back to the value persist_attempt read
+    UNDER the lock (stored with the attempt in PRIOR_STAMP) ONLY when the stamp still equals this attempt's own
+    timestamp: a stamp ensure_armed wrote since is left alone (H7). False = not done (the attempt then stays counted
+    as typed: the conservative direction)."""
+    prior_stamp = PRIOR_STAMP.pop((acct, ts), 0.0)
+    try:
+        with ea._StateLock() as lk:
+            if not lk.ok:
+                return False
+            cur, ok = ea.load_state_strict(ea.STATE)
+            if not ok:
+                return False
+            lst = cur.get(ATTEMPTS_KEY)
+            if isinstance(lst, dict) and isinstance(lst.get(acct), list):
+                lst[acct] = [t for t in lst[acct] if not (isinstance(t, (int, float)) and abs(t - ts) < 1e-6)]
+                cur[ATTEMPTS_KEY] = lst
+            lf = cur.get("last_forced_login")
+            if isinstance(lf, dict):
+                try:
+                    cur_stamp = float(lf.get(acct) or 0)
+                except (TypeError, ValueError):
+                    cur_stamp = 0.0
+                if abs(cur_stamp - ts) < 1e-6:        # still OUR stamp: put back what was there before
+                    if prior_stamp:
+                        lf[acct] = prior_stamp
+                    else:
+                        lf.pop(acct, None)
+                    cur["last_forced_login"] = lf
+            ud = cur.get(UNTYPED_KEY)
+            ud = ud if isinstance(ud, dict) else {}
+            keep = [t for t in (ud.get(acct) or []) if isinstance(t, (int, float)) and ts - t < 24 * 3600]
+            ud[acct] = keep + [ts]
+            cur[UNTYPED_KEY] = ud
+            return bool(ea.save_json_strict(ea.STATE, cur))
+    except Exception:
+        return False
+
+
+_TYPED_RX = re.compile(r"FX-1210 actual typed attempts=(\d+)(?: username_typed=(\d+))?")
+
+
+PRIOR_STAMP: dict = {}      # (acct, attempt ts) -> last_forced_login value read under persist_attempt's lock
+
+
+def typed_from_output(out: str):
+    """K from the LAST `FX-1210 actual typed attempts=K` line of relogin_one's output, else None (unknown:
+    treated as typed everywhere)."""
+    m = _TYPED_RX.findall(out or "")
+    return int(m[-1][0]) if m else None
+
+
+def result_from_output(out: str):
+    """(K, U) of the LAST FX line: K = attempts whose password was submitted, U = attempts that typed the email
+    (None when the line lacks username_typed=). (None, None) = no FX line. UNTYPED = K == 0 and U == 0 only: a line
+    without username_typed= is a typed one (H2)."""
+    m = _TYPED_RX.findall(out or "")
+    if not m:
+        return None, None
+    k, u = m[-1]
+    return int(k), (int(u) if u != "" else None)
 
 
 def _mark_once(key: str, acct: str, ts: float) -> bool:
@@ -498,14 +610,19 @@ def _restore_if_worse(path: Path, snap, acct: str) -> bool:
     return False
 
 
-def _kind_from(rc: int, out: str) -> str:
-    """relogin_one's own exit code wins (rc 5 = px_wall, rc 4 = needs_code); otherwise any px_wall FAILKIND
-    wins (the hold is the safer outcome), else the LAST FAILKIND line decides."""
+def _kind_from(rc, out: str) -> str:
+    """relogin_one's own exit code decides: rc 5 = px_wall, rc 4 = needs_code, any other rc = "" (a run that
+    ended with some other code never recorded a code / PX verdict, whatever text it printed on the way). Only a
+    run with no exit code of its own (rc 124 = killed on the gate's timeout, None / negative) falls back to the
+    text: a px_wall FAILKIND wins (the hold is the safer outcome), else the LAST FAILKIND line decides. FAILKIND
+    lines of the "signout-incomplete" probe are information, never a verdict (12-13 H3)."""
     if rc == 5:
         return V_PX
     if rc == 4:
         return V_CODE
-    kinds = re.findall(r"FAILKIND \S+=(\w+)", out or "")
+    if not (rc is None or rc == 124 or (isinstance(rc, int) and rc < 0)):
+        return ""
+    kinds = re.findall(r"FAILKIND (?!signout-incomplete=)\S+=(\w+)", out or "")
     if "px_wall" in kinds:
         return V_PX
     if kinds and kinds[-1] == "needs_code":
@@ -565,6 +682,7 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
     creds = creds_present(root / "config" / "target_accounts.json")
     max_att = int(_env_num("TARGET_ALLMEMBER_MAX_ATTEMPTS", 2, 1, 3))
     cap = int(_env_num("TARGET_ALLMEMBER_CAP_PER_6H", 2, 0, 6))
+    ucap = int(_env_num("TARGET_ALLMEMBER_UNTYPED_CAP_PER_6H", 4, 0, 12))     # 0 = untyped accounting OFF (H1)
     delay = _env_num("TARGET_ALLMEMBER_RETRY_DELAY_S", 120, 0, 900)
     stagger = _env_num("TARGET_ALLMEMBER_STAGGER_S", 8, 0, 60)
     state, st_ok = _load_state()
@@ -631,10 +749,24 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
                 emit(f"[ALLMEMBER] {a}: forced-login cap reached ({n}/{cap} in 6 h, ensure_armed's stamp counts) -- not logging in")
                 used[a] = max_att
                 continue
+            n_unt, bad_unt = (untyped_check(state, a, t) if ucap > 0 else (0, None))
+            if bad_unt:
+                verdicts[a] = V_FAILED
+                emit(f"[ALLMEMBER] {a}: untyped record malformed ({bad_unt}) -- fail closed, not opening the login page")
+                used[a] = max_att
+                continue
+            if ucap > 0 and n_unt >= ucap:
+                verdicts[a] = V_FAILED
+                emit(f"[ALLMEMBER] {a}: untyped page-open cap reached ({n_unt}/{ucap} in 6 h: the login page did not "
+                     f"offer a username field and nothing was typed) -- not opening the login page again")
+                used[a] = max_att
+                continue
             if dry:
                 emit(f"[ALLMEMBER] {a}: dry-run, would force-login (attempt {used[a] + 1}/{max_att}, {n}/{cap} used in 6 h)")
                 continue
-            pr = persist_attempt(a, t, cap=cap, ext_root=root)
+            pr_out: dict = {}
+            pr = persist_attempt(a, t, cap=cap, ext_root=root, prior_out=pr_out)
+            PRIOR_STAMP[(a, t)] = float(pr_out.get("prior_stamp") or 0.0)
             if pr == "blocked":
                 verdicts[a] = V_FAILED
                 emit(f"[ALLMEMBER] {a}: forced-login cap reached (another process logged in first; counted under the "
@@ -660,6 +792,9 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
             snap = _snapshot(cls[a]["path"], a)
             env = dict(ea.LOGIN_ENV)
             env.update({"RELOGIN_MAX_ATTEMPTS": "1", "TARGET_LOGIN_CLASSIFY": "1"})
+            # FX-1213-SIGNOUT: the gate's relogin_one call must carry the flag even from a scheduled task / second shell
+            # (not in ea.LOGIN_ENV: test_ensure_armed_money_1019 diffs that env against HEAD, flag-off identical)
+            env.setdefault("RELOGIN_SIGNOUT_HARD", os.environ.get("RELOGIN_SIGNOUT_HARD", "1"))
             emit(f"[ALLMEMBER] {a}: scripted forced login, attempt {used[a]}/{max_att} (home IP, hand-login env)")
             # floor 60 s: a login started with less than that left still gets a workable timeout, so the gate
             # overruns the budget by at most 60 s (the bat comment's worst case counts it)
@@ -668,6 +803,17 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
             restored = _restore_if_worse(cls[a]["path"], snap, a)
             nl, after = _jar_state_safe(cls[a]["path"], time.time())
             kind = _kind_from(rc, out)
+            typed_n, user_n = result_from_output(out)
+            # UNTYPED = the password was not submitted AND the email was not typed (a line without username_typed= is
+            # a typed one); ucap == 0 = accounting off: every attempt is a typed one, as before 12-13
+            untyped = ucap > 0 and typed_n == 0 and user_n == 0
+            if not untyped:
+                PRIOR_STAMP.pop((a, t), None)
+            if untyped:
+                # nothing at all was typed: not a typed login
+                if not record_untyped(a, t):
+                    emit(f"[ALLMEMBER] WARNING {a}: untyped attempt could NOT be moved out of the typed count "
+                         f"(state file) -- it stays counted as typed")
             jar_was_member = cls[a].get("jar_member", False)
             if not nl and (rc == 0 or not jar_was_member):
                 # a jar that already read member BEFORE the login (profile-guest, boot-skip or dead-phase
@@ -691,6 +837,18 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
                 emit(f"[ALLMEMBER] {a}={kind} -- not retrying (rc={rc}; see logs/screenshots/login_stall_post-password*)")
             else:
                 verdicts[a] = V_FAILED
+                if untyped:
+                    try:
+                        st_u, _ = _load_state()
+                        n_u = len(untyped_recent(st_u, a, t))
+                    except Exception:
+                        n_u = 0
+                    why_u = ("login page did not offer a username field" if "username field NOT found" in (out or "")
+                             else "the login stopped before the username step")
+                    emit(f"[ALLMEMBER] {a}: {why_u} (nothing typed; untyped {n_u}/{ucap} in 6 h)")
+                elif typed_n == 0 and user_n:
+                    emit(f"[ALLMEMBER] {a}: the email was typed but the login never reached the password step "
+                         f"(no password submitted); counts as a typed attempt")
                 emit(f"[ALLMEMBER] {a}: still not a member (rc={rc}; jar: {after}{'; jar restored' if restored else ''})")
     left = [a for a in pending if verdicts[a] == V_GUEST or (verdicts[a] == V_FAILED and used[a] < max_att)]
     if budget and (budget_hit or over()) and left:

@@ -150,9 +150,82 @@ async def _on_account_page_loggedin(tab) -> bool:
                 return False
 
 
+# FX-1213-SIGNOUT (RELOGIN_SIGNOUT_HARD=1, default OFF = the pre-12-13 sequence exactly).
+# 12-13 13:20 / 13:23: primary failed twice on "verify -> STILL HAS SESSION" then "username field NOT found".
+# relogin.log: after SIGNED OUT the username field was missing 0 of 173 cycles; after STILL HAS SESSION 17 of 21.
+_SIGNOUT_INCOMPLETE = False      # set by full_signout (flag on): still sessioned after the hard clear
+_HARD_ORIGINS = ("https://www.target.com", "https://target.com", "https://gsp.target.com", "https://login.target.com")
+
+
+def _signout_hard_on() -> bool:
+    return os.environ.get("RELOGIN_SIGNOUT_HARD", "0").strip() == "1"
+
+
+async def _hard_clear(tab) -> None:
+    """Escalated clear. Every CDP call is wrapped on its own: one failing never aborts the rest."""
+    try:
+        import zendriver as uc
+        cdp = uc.cdp
+    except Exception as e:
+        log("SIGNOUT", f"hard clear: zendriver unavailable: {e}")
+        return
+    calls = [(f"clear_data_for_origin {o}", (lambda o=o: cdp.storage.clear_data_for_origin(o, "all")))
+             for o in _HARD_ORIGINS]
+    calls.append(("network.clear_browser_cookies", lambda: cdp.network.clear_browser_cookies()))
+    calls.append(("storage.clear_cookies", lambda: cdp.storage.clear_cookies()))
+    for name, mk in calls:
+        try:
+            await asyncio.wait_for(tab.send(mk()), timeout=8)
+        except Exception as e:
+            log("SIGNOUT", f"hard clear: {name} failed: {type(e).__name__}: {str(e)[:80]}")
+    try:
+        await asyncio.wait_for(tab.evaluate("(()=>{try{localStorage.clear();sessionStorage.clear();}catch(e){}})()"), timeout=8)
+    except Exception as e:
+        log("SIGNOUT", f"hard clear: localStorage.clear failed: {type(e).__name__}")
+    await asyncio.sleep(1.5)
+
+
+async def _verify_signed_out(tab, hard: bool, bounded: bool = False):
+    """(signed_out, line_suffix). Flag off: the url test alone, no extra call. Flag on: also the
+    page's own location.href (tab.url can lag a redirect) and the token's sut claim (G = guest).
+    bounded=True (the re-verify after the hard clear): the navigation gets 20 s; a hang or error reads as
+    "STILL HAS SESSION" with nav=timeout/error, and the login goes on."""
+    if bounded:
+        try:
+            await asyncio.wait_for(tab.get("https://www.target.com/account"), timeout=20)
+        except Exception as e:
+            return False, f" nav={'timeout' if isinstance(e, asyncio.TimeoutError) else type(e).__name__}"
+    else:
+        await tab.get("https://www.target.com/account")
+    await asyncio.sleep(3)
+    url = (getattr(tab, 'url', '') or '').lower()
+    signed_out = ('login' in url or 'signin' in url)
+    if not hard:
+        return signed_out, ""
+    extra = ""
+    try:
+        href = await asyncio.wait_for(tab.evaluate("String(location.href||'')"), timeout=5)
+        h = str(href or "").lower()
+        if 'login' in h or 'signin' in h:
+            signed_out = True
+        extra += f" href={_url_origin_path(href)}"
+    except Exception:
+        extra += " href=?"
+    try:
+        from harvest_accounts import _export_cookies
+        from src.jar_guard import sut_of
+        extra += f" sut={sut_of(await _export_cookies(tab)) or 'none'}"
+    except Exception:
+        extra += " sut=?"
+    return signed_out, extra
+
+
 async def full_signout(tab) -> bool:
     """Clear cookies + storage so NO account is remembered. Verify /account now
     redirects to the login (username-request) screen."""
+    global _SIGNOUT_INCOMPLETE
+    _SIGNOUT_INCOMPLETE = False
+    hard = _signout_hard_on()
     log("SIGNOUT", "clearing cookies + storage...")
     try:
         await tab.get("https://www.target.com")
@@ -171,11 +244,14 @@ async def full_signout(tab) -> bool:
         log("SIGNOUT", f"warning: {e}")
     # Verify signed out: /account must redirect to login.
     try:
-        await tab.get("https://www.target.com/account")
-        await asyncio.sleep(3)
-        url = (getattr(tab, 'url', '') or '').lower()
-        signed_out = ('login' in url or 'signin' in url)
-        log("SIGNOUT", f"verify: url={tab.url[:80]} -> {'SIGNED OUT' if signed_out else 'STILL HAS SESSION'}")
+        signed_out, extra = await _verify_signed_out(tab, hard)
+        log("SIGNOUT", f"verify: url={tab.url[:80]} -> {'SIGNED OUT' if signed_out else 'STILL HAS SESSION'}{extra}")
+        if hard and not signed_out:
+            await _hard_clear(tab)
+            signed_out, extra = await _verify_signed_out(tab, hard, bounded=True)
+            log("SIGNOUT", f"hard clear (reason=still_has_session) -> "
+                           f"{'SIGNED OUT' if signed_out else 'STILL HAS SESSION'} url={tab.url[:80]}{extra}")
+            _SIGNOUT_INCOMPLETE = not signed_out
         return signed_out
     except Exception as e:
         log("SIGNOUT", f"verify error: {e}")
@@ -234,6 +310,8 @@ async def _advance(tab, present_check, label) -> bool:
 # account, so a typed login can never pass it: do not retry), 'px_wall' = HUMAN/PerimeterX
 # Press & Hold (a retry only deepens it, C-1018-32), 'stall' = anything else that did not advance.
 _LAST_FAIL_KIND = ""
+_USERNAME_TYPED = 0      # attempts in this run where the username was typed
+_PW_SUBMITTED = 0        # attempts in this run where the PASSWORD was submitted (= typed login attempts)
 _FAIL_KIND: dict = {}      # acct -> needs_code | px_wall (single-account exit codes 4 / 5)
 _CODE_RX = None
 _PX_RX = None
@@ -323,17 +401,30 @@ async def _stall_probe(tab, label) -> None:
             buttons: q('button').slice(0, 8),
             px: !!document.querySelector('#px-captcha, [id^="px-captcha"], [class*="px-captcha"]'),
             otp: !!document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="verification" i]'),
+            pxEl: document.querySelectorAll('[id*="px-captcha" i], [class*="px-captcha" i]').length,
+            pxFrame: Array.from(document.querySelectorAll('iframe')).filter(f => /px-captcha/i.test((f.id || '') + ' ' + (f.className || ''))).length,
+            frames: document.querySelectorAll('iframe').length,
+            ready: String(document.readyState || ''), bodyLen: txt.length,
+            cookieNames: (() => { try { return document.cookie.split(';').map(c => c.trim()).filter(c => c.indexOf('=') > 0).map(c => c.split('=')[0].trim()).filter(n => /login|session|token|px|_px/i.test(n)).slice(0, 20); } catch (e) { return ['?']; } })(),
+            cookieNameless: (() => { try { return document.cookie.split(';').map(c => c.trim()).filter(c => c && c.indexOf('=') <= 0).length; } catch (e) { return -1; } })(),
             text: txt.slice(0, 700)
           };
         })()"""), timeout=5)
         if isinstance(info, dict):
             global _LAST_FAIL_KIND
             _LAST_FAIL_KIND = _classify_info(info)
-            if _classify_on():
+            if label == "signout-incomplete":
+                # information only: a FAILKIND line is a verdict of a real login step (the gate parses them)
+                log("STALL", f"signout-incomplete kind={_LAST_FAIL_KIND}")
+            elif _classify_on():
                 log("LOGIN", f"FAILKIND {label}={_LAST_FAIL_KIND}")
             log("STALL", f"{label}: url={_url_origin_path(info.get('url'))!r} title={_scrub(info.get('title'))!r} px={info.get('px')}")
             log("STALL", f"{label}: alerts={_scrub(info.get('alerts'))} headings={_scrub(info.get('headings'))}")
             log("STALL", f"{label}: inputs={_scrub(info.get('inputs'))} buttons={_scrub(info.get('buttons'))}")
+            log("STALL", f"{label}: ready={info.get('ready')} bodyLen={info.get('bodyLen')} frames={info.get('frames')} "
+                         f"px_elements={info.get('pxEl')} px_iframes={info.get('pxFrame')} "
+                         f"cookie_names(non-HttpOnly, filtered)={_scrub(info.get('cookieNames'))} "
+                         f"cookie_nameless={info.get('cookieNameless')}")
             log("STALL", f"{label}: text={_scrub(info.get('text'))!r}")
         try:
             _os.makedirs('logs/screenshots', exist_ok=True)
@@ -418,7 +509,7 @@ async def reveal_password(tab) -> bool:
 
 
 async def login(tab, email, password) -> bool:
-    global _LAST_FAIL_KIND
+    global _LAST_FAIL_KIND, _USERNAME_TYPED, _PW_SUBMITTED
     _LAST_FAIL_KIND = ""
     log("LOGIN", "navigating to username-request sign-in...")
     await tab.get("https://www.target.com/login?client_id=ecom-web-1.0.0"
@@ -428,9 +519,12 @@ async def login(tab, email, password) -> bool:
     ef = await _find_input(tab, ('input[name="username"]', 'input#username', 'input[type="email"]',
                                  'input[autocomplete="username"]', 'input[name="email"]'), timeout=6)
     if not ef:
-        log("LOGIN", "username field NOT found"); return False
+        log("LOGIN", "username field NOT found")
+        await _stall_probe(tab, "username-missing")     # 12-13: what page was it? (nothing typed yet)
+        return False
     await ef.click(); await asyncio.sleep(0.3)
     await _type_humanish(ef, email)
+    _USERNAME_TYPED += 1
     await asyncio.sleep(0.3)
     if not await _fill_verified(tab, 'input[name="username"], input[type="email"], input#username', email):
         log("LOGIN", "username did not register reliably — re-filled via React setter")
@@ -446,12 +540,16 @@ async def login(tab, email, password) -> bool:
         log("LOGIN", "could NOT advance past username"); return False
 
     if not await reveal_password(tab):
-        log("LOGIN", "could NOT reach password field after username"); return False
+        log("LOGIN", "could NOT reach password field after username")
+        await _stall_probe(tab, "password-missing")
+        return False
 
     await ensure_kmsi(tab)
     pw = await _find_input(tab, ('input[type="password"]',), timeout=4)
     if not pw:
-        log("LOGIN", "password field vanished"); return False
+        log("LOGIN", "password field vanished")
+        await _stall_probe(tab, "password-vanished")
+        return False
     await pw.click(); await asyncio.sleep(0.3)
     await _type_humanish(pw, password)
     await asyncio.sleep(0.3)
@@ -462,6 +560,7 @@ async def login(tab, email, password) -> bool:
 
     async def _password_present():
         return bool(await _find_input(tab, ('input[type="password"]',), timeout=1))
+    _PW_SUBMITTED += 1      # the password is about to be submitted: THIS is a typed login attempt
     await _advance(tab, _password_present, "password")
     await asyncio.sleep(4)
     if _classify_on():
@@ -668,10 +767,24 @@ async def relogin_account(acc: dict, force: bool = False, manual: bool = False) 
         # CDP form-submit on Target's React login is intermittently a no-op, so a
         # couple of retries take per-attempt reliability to near-certain.
         ok = False
+        global _USERNAME_TYPED, _PW_SUBMITTED, _LAST_FAIL_KIND
+        _USERNAME_TYPED = 0
+        _PW_SUBMITTED = 0
         _n_max = _max_attempts()
         for attempt in range(1, _n_max + 1):
             log("ACCOUNT", f"{acc_id}: attempt {attempt}/3")
             await full_signout(tab)
+            if _SIGNOUT_INCOMPLETE:
+                # FX-1213-SIGNOUT: still sessioned after the hard clear. Record the page (read-only), then
+                # go on to the normal sign-in navigation + username search: a 3/7 case on /account worked.
+                _LAST_FAIL_KIND = ""
+                await _stall_probe(tab, "signout-incomplete")
+                if _classify_on() and _LAST_FAIL_KIND == "px_wall":
+                    # H3: a PX-flagged session: typing the email + password into it only deepens the wall
+                    _FAIL_KIND[acc_id] = "px_wall"
+                    log("ACCOUNT", f"{acc_id}: px_wall at signout-incomplete -- NOT typing a login, NOT retrying")
+                    ok = False
+                    break
             ok = await login(tab, acc["username"], acc["password"])
             if ok:
                 break
@@ -685,8 +798,11 @@ async def relogin_account(acc: dict, force: bool = False, manual: bool = False) 
             log("ACCOUNT", f"{acc_id}: attempt {attempt} did not log in — retrying")
             await asyncio.sleep(2)
         log("RESULT", f"{acc_id}: {'LOGGED IN ✅' if ok else 'NOT logged in ❌ (after 3 attempts)'}")
-        if not ok and (attempt != 3 or acc_id in _FAIL_KIND):
-            log("RESULT", f"{acc_id}: FX-1210 actual typed attempts={attempt} kind={_FAIL_KIND.get(acc_id, 'stall')}")
+        if not ok and (attempt != 3 or acc_id in _FAIL_KIND or _PW_SUBMITTED != attempt):
+            # typed = attempts where the PASSWORD was submitted (12-13: a page that never offered the username
+            # field used to log attempts=1 with nothing typed); username_typed = attempts that typed the email
+            log("RESULT", f"{acc_id}: FX-1210 actual typed attempts={_PW_SUBMITTED} username_typed={_USERNAME_TYPED} "
+                          f"kind={_FAIL_KIND.get(acc_id, 'stall')}")
         if ok:
             cookies = await _export_cookies(tab)
             _write_session(ROOT / acc["session_path"], cookies, identity)
