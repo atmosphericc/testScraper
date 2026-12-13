@@ -18,6 +18,10 @@
 --                 reached_pct ~0 with w2_denied ~100% (the swapped sensor was rejected at wall-2 -- i.e.
 --                 the guest/cross-browser sensor is not portable; see the Q1 E-SHOOTER gap).
 --   INCONCLUSIVE  banked_replay past_limiter < 20 on the armed account (too few admits to read a rate).
+-- 2026-11-20 FX-1120-STALE: a third cred_source, banked_stale (a set from the bank's stale tier, used because the
+-- fresh tier was empty), appears per account too. For THIS rule it counts with page_signed as "the fresh bank was
+-- empty" (WORKED needs fresh banked_replay admits); its own Shape pass rate is read in cred_wall2 / cred_stale_age.
+-- (page_signed home lifetime = 1/284 ~0.35-0.4%; the two figures quoted across the repo are the same number rounded.)
 SELECT COALESCE(s.ident, '?') AS ident,
        COALESCE(s.cred_source, '?') AS cred_source,
        SUM(s.gate IN ('wall2_denied', 'admitted_fs', 'cart', 'inventory', 'cart_limit')) AS past_limiter,

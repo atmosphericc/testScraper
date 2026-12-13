@@ -96,7 +96,7 @@ POST https://carts.target.com/web_checkouts/v1/cart_items?field_groups=CART,CART
 **Response status codes:**
 - `200` / `201` — success
 - `401` — auth token expired; wait for React to refresh, then retry
-- `403 + HTML body` — Shape Security block (stale/missing headers)
+- `403 + HTML body` — Shape Security block (stale/missing headers). **CORRECTION 2026-11-20 [MEASURED]:** 0 main-tab shots in the event store (19,873 since 2026-06) ever drew a 403; the Shape rejection in the harvest era is the keyless `401` at the SSX hop (`wall2_denied`). This line describes the pre-09-03 page-signed era and no observed case.
 - `400 MAX_PURCHASE_LIMIT_EXCEEDED` — the only purchase-limit form ever observed (4 times, every one a cumulative re-add; each self-heal then ended 401 + a 90 s lockout). `409` / `422` with `OUT_OF_STOCK` / `PURCHASE_LIMIT` are what the executor handles in code, but **0 of 18,785 shots ever got a 422 or 409** [MEASURED 10-19, C-1018-27]
 - `424` — checkout POST rejected (see `tgt-cart-error-key` response header)
 
@@ -293,6 +293,7 @@ Shape can detect CDP instrumentation through JavaScript side effects.
 7. Header order and `Sec-Fetch-*`, `Accept-Language`, `Origin`, `Referer` presence
 
 **90-second header TTL** is correct based on observed token rotation (~2 min validity). Stale tokens return 403. Warmup tab must re-fire dummy POST to refresh before main tab's real purchase attempt.
+**SUPERSEDED 2026-11-20 [MEASURED, docs/CLAIMS.md C-1120-02]:** the "~2 min validity" was never measured and "stale tokens return 403" has no observed case (0 shot 403s ever). The harvest-era bank replays real-click Shape sets up to 300 s old with NO acceptance decay by age inside that cap (<60 s 46/170 reached the cart service, 60-120 s 10/23, 120-180 s 5/11); no set older than 299 s was ever replayed before FX-1120-STALE, whose readout (`q.py cred_stale_age`) is what will measure the real lifetime. Refract's published figure is "usually 10-15 minutes, 10 minutes is our safe maximum".
 
 **Warmup tab strategy** (persistent background tab) continuously refreshes tokens so main purchase tab always has fresh headers.
 
@@ -460,7 +461,8 @@ navigations + RedSky reads).
 The mechanism winning 2026 Target bots (Refract / Stellar / Hidden AIO / Shikari)
 share, per their own docs: a HARVESTER drives the genuine add-to-cart on an
 in-stock product, captures the Shape header set that real interaction minted,
-banks ~3 per task (TTL 5-15 min) and replays one per shot -- "each protected
+banks ~3 per task (TTL "usually 10-15 minutes ... 10 minutes is our safe maximum";
+corrected 2026-11-20 from "5-15", which the source never says) and replays one per shot -- "each protected
 request consumes one cookie"; ~80% blocks on hot drops are normal and they win on
 the ~20% that pass. Our byte-audit (09-03): the main-tab ATC had carried the
 `-a0` behavioral chunk 0 / 53,950 times and no genuine page-button add had ever
@@ -503,7 +505,7 @@ human-click add on `A-21516452`:
 
 ## Open Gaps
 
-1. **Shape header TTL monitoring** — no alerting when 90-second cache approaches stale threshold. Add proactive refresh trigger at 60 seconds.
+1. **Shape header TTL monitoring** — no alerting when 90-second cache approaches stale threshold. Add proactive refresh trigger at 60 seconds. *(2026-11-20: obsolete -- the harvest bank's `refill_wanted` re-clicks past half the 300 s replay cap, and the measured acceptance shows no decay inside it; the real lifetime is the FX-1120-STALE readout.)*
 2. **CVV modal race condition** — no timeout/retry if modal appears after Place Order but before confirmation URL check completes. Add 12s poll timeout + retry.
 3. **Circuit breaker** — no automatic pause after repeated failures. Device blocks accumulate faster if retries continue during Shape scoring decay.
 4. **End-to-end testing** — untested full flow from product page → confirmation on live environment.

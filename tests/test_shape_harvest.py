@@ -1617,6 +1617,215 @@ def test_fx1118_browse_mix():
     check("fx1118b_nav_sequence", btab.gets == ["https://www.target.com/", h.pdp_url("222")])
 
 
+def test_fx1120_stale_tier():
+    """2026-11-20 FX-1120-STALE: a second, stale tier of the bank used only when the fresh tier has nothing.
+    Flag off (stale_tier_s=0) = byte-identical bank; on = aged sets ride the shot that would go page-signed,
+    tagged tier=stale on the REPLAY line (-> cred_source banked_stale in the event store)."""
+    import os as _os
+    _os.environ.pop('TARGET_HARVEST_MAX_REPLAY_AGE_S', None)
+    # -- config: default off, clamps
+    c0 = h.config({})
+    check("st_config_default_off", c0['stale_tier_s'] == 0.0 and c0['stale_tier_n'] == 12)
+    c1 = h.config({'TARGET_HARVEST_STALE_TIER_S': '14400', 'TARGET_HARVEST_STALE_TIER_N': '60'})
+    check("st_config_values", c1['stale_tier_s'] == 14400.0 and c1['stale_tier_n'] == 60)
+    c2 = h.config({'TARGET_HARVEST_STALE_TIER_S': '999999', 'TARGET_HARVEST_STALE_TIER_N': '500'})
+    check("st_config_clamped", c2['stale_tier_s'] == 43200.0 and c2['stale_tier_n'] == 60)
+    c3 = h.config({'TARGET_HARVEST_STALE_TIER_S': 'junk'})
+    check("st_config_garbage_is_off", c3['stale_tier_s'] == 0.0)
+    # verifier C7 caveat: nan / inf slip through a min/max clamp (comparisons are False) -> must be OFF, not max
+    check("st_config_nan_inf_off", h.config({'TARGET_HARVEST_STALE_TIER_S': 'nan'})['stale_tier_s'] == 0.0
+          and h.config({'TARGET_HARVEST_STALE_TIER_S': 'inf'})['stale_tier_s'] == 0.0
+          and h.ShapeBank(1, 100.0, stale_tier_s=float('nan')).stale_tier_s == 0.0
+          and h.ShapeBank(1, 100.0, stale_tier_s=1e9).stale_tier_s == 43200.0
+          and h.ShapeBank(1, 100.0, stale_tier_s=10.0, stale_tier_n=999).stale_tier_n == 60)
+    # -- OFF: nothing is ever demoted; summary unchanged; pops identical to the pre-11-20 bank
+    b = h.ShapeBank(2, 100.0)
+    b.push(HD, {'tcin': '1'}, now=0.0)
+    b.push(HD, {'tcin': '2'}, now=10.0)
+    b.push(HD, {'tcin': '3'}, now=20.0)            # capacity: '1' dropped
+    check("st_off_capacity_not_demoted", b.stale_count(20.0) == 0 and b.stale_tier_banked == 0 and b.expired == 1)
+    check("st_off_ttl_pop_none", b.pop_fresh(500.0) is None and b.stale_count(500.0) == 0)
+    check("st_off_summary_unchanged", 'stale_tier' not in b.summary(500.0) and b.summary(500.0).endswith('stale=0'))
+    bf = h.ShapeBank(1, 100.0)
+    bf.push(HD, now=0.0)
+    check("st_off_entry_tier_fresh", bf.pop_fresh(1.0).get('tier') == 'fresh' and bf.last_clear_stale == 0)
+    # -- ON: TTL-expired sets move to the stale tier and ride a shot when the fresh tier is empty
+    s = h.ShapeBank(2, 100.0, stale_tier_s=1000.0, stale_tier_n=3)
+    s.push(HD, {'tcin': 'a'}, now=0.0)
+    s.push(HD, {'tcin': 'b'}, now=50.0)
+    check("st_on_fresh_first", s.pop_fresh(60.0)['meta']['tcin'] == 'b' and s.stale_count(60.0) == 0)
+    e = s.pop_fresh(200.0)                          # 'a' is 200 s old > TTL 100 -> demoted -> popped as stale
+    check("st_on_ttl_demotes_then_pops", e is not None and e['meta']['tcin'] == 'a' and e.get('tier') == 'stale'
+          and s.stale_tier_banked == 1 and s.stale_tier_replayed == 1 and s.replayed == 1 and s.expired == 1)
+    check("st_on_count_need_fresh_only", s.count(200.0) == 0 and s.need(200.0) == 2 and s.newest_age(200.0) is None)
+    check("st_on_summary_suffix", 'stale_tier=0/3 st_replayed=1' in s.summary(200.0))
+    # capacity eviction demotes too; stale pop is LIFO (least aged first); the fresh set still wins
+    s2 = h.ShapeBank(1, 100.0, stale_tier_s=1000.0, stale_tier_n=3)
+    s2.push(HD, {'tcin': 'old'}, now=0.0)
+    s2.push(HD, {'tcin': 'mid'}, now=10.0)         # evicts 'old' -> stale
+    s2.push(HD, {'tcin': 'new'}, now=20.0)         # evicts 'mid' -> stale
+    check("st_on_capacity_demotes", s2.stale_count(20.0) == 2 and s2.count(20.0) == 1)
+    check("st_on_fresh_beats_stale", s2.pop_fresh(21.0)['meta']['tcin'] == 'new')
+    check("st_on_stale_lifo", s2.pop_fresh(22.0)['meta']['tcin'] == 'mid' and s2.pop_fresh(23.0)['meta']['tcin'] == 'old'
+          and s2.pop_fresh(24.0) is None)
+    # stale age cap + stale capacity cap
+    s3 = h.ShapeBank(1, 100.0, stale_tier_s=500.0, stale_tier_n=2)
+    for i, t in enumerate((0.0, 10.0, 20.0, 30.0)):
+        s3.push(HD, {'tcin': f't{i}'}, now=t)       # three evictions -> stale holds at most 2 (t1, t2)
+    check("st_on_stale_capacity", s3.stale_count(30.0) == 2 and s3.stale_tier_expired == 1)
+    check("st_on_stale_age_cap", s3.pop_fresh(600.0) is None and s3.stale_count(600.0) == 0)
+    # the replay-cap discard branch demotes instead of losing the sets
+    _os.environ['TARGET_HARVEST_MAX_REPLAY_AGE_S'] = '50'
+    try:
+        s4 = h.ShapeBank(3, 300.0, stale_tier_s=1000.0, stale_tier_n=5)
+        s4.push(HD, {'tcin': 'x'}, now=0.0)
+        e4 = s4.pop_fresh(100.0)                   # 100 s > cap 50 -> discard branch -> stale pop
+        # verifier D6: a set that came BACK from the stale tier was not discarded -> `stale` stays 0
+        check("st_on_cap_discard_demotes", e4 is not None and e4.get('tier') == 'stale' and s4.stale == 0
+              and s4.stale_tier_banked == 1 and s4.stale_tier_replayed == 1)
+        s4b = h.ShapeBank(3, 300.0, stale_tier_s=60.0, stale_tier_n=5)
+        s4b.push(HD, {'tcin': 'x'}, now=0.0)
+        check("st_on_cap_discard_too_old_counts_stale", s4b.pop_fresh(100.0) is None and s4b.stale == 1
+              and s4b.stale_tier_expired == 1 and s4b.stale_count(100.0) == 0)
+        s5 = h.ShapeBank(3, 300.0)                 # tier OFF: the discard branch still returns None
+        s5.push(HD, {'tcin': 'x'}, now=0.0)
+        check("st_off_cap_discard_none", s5.pop_fresh(100.0) is None and s5.stale == 1)
+        s6 = h.ShapeBank(3, 300.0, stale_tier_s=1000.0, stale_tier_n=5)
+        s6.push(HD, {'tcin': 'clean-old'}, now=0.0)
+        a0 = dict(HD); a0['X-GyJwza5Z-a0'] = 'zz'
+        s6.push(a0, {'tcin': 'bloated-new'}, now=90.0)
+        e6 = s6.pop_fresh(100.0, prefer_no_a0=True)
+        check("st_on_prefer_no_a0_fresh_first", e6['meta']['tcin'] == 'bloated-new' and e6.get('tier') == 'fresh')
+    finally:
+        _os.environ.pop('TARGET_HARVEST_MAX_REPLAY_AGE_S', None)
+    # relaunch flush clears both tiers (return value = fresh count, as before; stale count via last_clear_stale)
+    s7 = h.ShapeBank(1, 100.0, stale_tier_s=1000.0, stale_tier_n=5)
+    s7.push(HD, {'tcin': 'p'}, now=0.0)
+    s7.push(HD, {'tcin': 'q'}, now=1.0)
+    n7 = s7.clear()
+    check("st_on_clear_flushes_both", n7 == 1 and s7.last_clear_stale == 1 and s7.stale_count(2.0) == 0
+          and s7.stale_tier_expired == 1 and s7.pop_fresh(2.0) is None)
+    check("st_exe_flush_logs_stale", '+ (f" + {ns} stale-tier set(s)" if ns else "")' in EXE_SRC
+          and "ns = int(getattr(self._shape_bank, 'last_clear_stale', 0) or 0)" in EXE_SRC and "if n or ns:" in EXE_SRC)
+    # verifier D4: the stale tier honours prefer_no_a0 (least-aged set WITHOUT -a0 first, then LIFO)
+    a0x = dict(HD); a0x['X-GyJwza5Z-a0'] = 'zz'
+    s8 = h.ShapeBank(1, 100.0, stale_tier_s=1000.0, stale_tier_n=5)
+    s8.push(HD, {'tcin': 'lean'}, now=0.0)
+    s8.push(a0x, {'tcin': 'bloated'}, now=10.0)     # evicts lean -> stale
+    s8.push(HD, {'tcin': 'lean2'}, now=20.0)        # evicts bloated -> stale (freshest stale)
+    check("st_on_prefer_no_a0_fresh_wins", s8.pop_fresh(21.0, prefer_no_a0=True)['meta']['tcin'] == 'lean2')
+    check("st_on_prefer_no_a0_stale", s8.pop_fresh(22.0, prefer_no_a0=True)['meta']['tcin'] == 'lean'
+          and s8.pop_fresh(23.0, prefer_no_a0=True)['meta']['tcin'] == 'bloated' and s8.pop_fresh(24.0) is None)
+    # verifier D3: stale-tier mutations are serialised (the manager thread prunes via newest_age while the loop pops)
+    import threading as _thr
+    s9 = h.ShapeBank(2, 100.0, stale_tier_s=5000.0, stale_tier_n=60)
+    check("st_lock_present", isinstance(s9._lock, type(_thr.RLock())) and s9._stale_lock is s9._lock)
+    # verifier R1: the fresh->stale hand-off is atomic -- two threads pruning the same expired sets never
+    # demote one twice, and a prune racing clear() never resurrects a flushed set
+    s10 = h.ShapeBank(6, 100.0, stale_tier_s=5000.0, stale_tier_n=60)
+    dup, errs2 = [], []
+    def _fill():
+        for i in range(300):
+            s10.push(HD, {'tcin': f'f{i}'}, now=float(i))
+    def _pruner(off):
+        try:
+            for i in range(300):
+                s10.newest_age(float(i) + off)
+        except Exception as ex:  # pragma: no cover
+            errs2.append(ex)
+    _fill()
+    ts2 = [_thr.Thread(target=_pruner, args=(150.0,)), _thr.Thread(target=_pruner, args=(151.0,)),
+           _thr.Thread(target=_pruner, args=(152.0,))]
+    [t.start() for t in ts2]; [t.join(10.0) for t in ts2]
+    seen = [e['meta']['tcin'] for e in list(s10._stale)]
+    check("st_lock_no_double_demotion", not errs2 and len(seen) == len(set(seen)) and len(seen) <= 60)
+    s11 = h.ShapeBank(6, 100.0, stale_tier_s=5000.0, stale_tier_n=60)
+    for i in range(6):
+        s11.push(HD, {'tcin': f'k{i}'}, now=float(i))
+    s11.clear()
+    s11.newest_age(500.0)                       # a late prune after the flush must find nothing to demote
+    check("st_clear_then_prune_no_resurrection", s11.stale_count(500.0) == 0 and s11.pop_fresh(500.0) is None)
+    check("st_ctor_n_garbage", h.ShapeBank(1, 100.0, stale_tier_s=10.0, stale_tier_n=float('inf')).stale_tier_n == 12
+          and h.ShapeBank(1, 100.0, stale_tier_s=10.0, stale_tier_n=0).stale_tier_n == 1
+          and h.ShapeBank(1, 100.0, stale_tier_s=10 ** 400, stale_tier_n=5).stale_tier_s == 0.0)
+    got, errs = [], []
+    def _writer():
+        try:
+            for i in range(400):
+                s9.push(HD, {'tcin': f'w{i}'}, now=float(i))
+                s9.newest_age(float(i) + 150.0)      # prunes -> demotes (the manager-thread path)
+        except Exception as ex:  # pragma: no cover
+            errs.append(ex)
+    def _reader():
+        try:
+            for i in range(400):
+                e = s9.pop_fresh(float(i) + 160.0)
+                if e is not None:
+                    got.append(e['meta']['tcin'])
+        except Exception as ex:  # pragma: no cover
+            errs.append(ex)
+    ts = [_thr.Thread(target=_writer), _thr.Thread(target=_reader)]
+    [t.start() for t in ts]; [t.join(10.0) for t in ts]
+    check("st_lock_no_errors_no_double_handout", not errs and len(got) == len(set(got)))
+    # verifier C1: the window-census suffix appears ONLY while the tier is on (byte-identical line otherwise)
+    check("st_exe_census_suffix_conditional",
+          'if getattr(self._shape_bank, \'stale_tier_s\', 0) > 0 else "")' in EXE_SRC
+          and 'f"stale={w[\'stale\']}"\n' in EXE_SRC)
+    # -- executor wiring: constructor passes the knobs; REPLAY line carries tier=stale only for a stale set
+    check("st_exe_ctor_passes_knobs", "stale_tier_s=self._harvest_cfg.get('stale_tier_s', 0.0)" in EXE_SRC
+          and "stale_tier_n=self._harvest_cfg.get('stale_tier_n', 12)" in EXE_SRC)
+    check("st_exe_replay_line_tag", '+ (" tier=stale" if _stale_tier else "")' in EXE_SRC
+          and "_stale_tier = (entry.get('tier') == 'stale')" in EXE_SRC)
+    i_tag = EXE_SRC.find('+ (" tier=stale" if _stale_tier else "")')
+    i_bank = EXE_SRC.find('+ f" | {self._shape_bank.summary()}")', i_tag)
+    check("st_exe_tag_before_bank_summary", 0 < i_tag < i_bank)
+    check("st_exe_census_key", "st_replay={int(w.get('st_replay', 0))}" in EXE_SRC)
+    _hsrc = Path(h.__file__).read_text(encoding='utf-8')
+    check("st_bank_stale_pop_passes_prefer", _hsrc.count("self._pop_stale(now, prefer_no_a0)") == 2
+          and "with self._lock:" in _hsrc and "self._lock = threading.RLock()" in _hsrc)
+    check("st_exe_set_ready_fresh_only", "age = self._shape_bank.newest_age()" in
+          EXE_SRC[EXE_SRC.find("def harvest_set_ready"):EXE_SRC.find("def _harvest_hold_reason")])
+    # -- live-ish: the executor's replay lookup emits the tag for a stale set and files the census key
+    import asyncio as _aio  # noqa: F401
+    from src.session.purchase_executor import PurchaseExecutor  # noqa: E402
+    ex = object.__new__(PurchaseExecutor)
+    ex._harvest_cfg = dict(h.config({}), enabled=True, replay=True)
+    ex._harvest_replay_on = True
+    ex._harvest_selftest_armed = False
+    ex._harvest_win = {'shots': 0, 'replayed': 0, 'a0': 0, 'stale': 0}
+    ex._harvest_last_replay = None
+    ex._harvest_browser_ref = None
+    ex.session_manager = SimpleNamespace(browser=None)
+    logs = []
+    ex._harvest_log = lambda msg: logs.append(msg)
+    ex._harvest_acct = lambda: 'primary'
+    ex.logger = SimpleNamespace(info=lambda *a, **k: None)
+    ex._shape_bank = h.ShapeBank(1, 100.0, stale_tier_s=1000.0, stale_tier_n=5)
+    ex._shape_bank.push(HD, {'tcin': 'st'}, now=time.time() - 500.0)   # 500 s old: past TTL -> stale tier
+    req = {'Cookie': 'live=1', 'User-Agent': 'UA', 'Content-Type': 'application/json',
+           'X-GyJwza5Z-a': 'PA', 'X-GyJwza5Z-b': 'PB', 'X-GyJwza5Z-c': 'PC', 'X-GyJwza5Z-d': 'PD',
+           'X-GyJwza5Z-f': 'PF', 'X-GyJwza5Z-z': 'PZ', 'x-application-name': 'web', 'sec-ch-ua': 'x'}
+    out = ex._harvest_replay_headers_for('main', req)
+    rl = [m for m in logs if m.startswith('REPLAY on main shot')]
+    check("st_exe_stale_rides_shot", out is not None and len(rl) == 1 and ' tier=stale | bank=' in rl[0]
+          and ex._harvest_win.get('st_replay') == 1 and ex._harvest_win['replayed'] == 1
+          and ex._harvest_last_replay['tier'] == 'stale' and ex._harvest_last_replay['age'] >= 499)
+    check("st_exe_stale_line_parses_as_replay", rl[0].startswith('REPLAY on main shot: banked set age=')
+          and ' hdr_bytes=' in rl[0] and rl[0].count(' | bank=') == 1)
+    logs.clear()
+    ex._shape_bank.push(HD, {'tcin': 'fresh'})
+    out2 = ex._harvest_replay_headers_for('main', req)
+    rl2 = [m for m in logs if m.startswith('REPLAY on main shot')]
+    check("st_exe_fresh_line_untagged", out2 is not None and len(rl2) == 1 and ' tier=stale' not in rl2[0]
+          and ' tier=' not in rl2[0].split(' | bank=')[0]
+          and ex._harvest_win.get('st_replay') == 1 and ex._harvest_last_replay['tier'] == 'fresh')
+    logs.clear()
+    out3 = ex._harvest_replay_headers_for('main', req)
+    check("st_exe_empty_both_tiers_page_signed", out3 is None and any('bank EMPTY at shot time' in m for m in logs))
+    # bat + manifest pins
+    check("st_bat_armed", 'set TARGET_HARVEST_STALE_TIER_S=14400' in BAT_SRC and 'set TARGET_HARVEST_STALE_TIER_N=60' in BAT_SRC)
+
+
 if __name__ == '__main__':
     for fn in (test_prefix_and_tokens, test_merge, test_bank, test_bezier_and_click_point, test_config_and_js,
                test_header_bytes,
@@ -1633,7 +1842,9 @@ if __name__ == '__main__':
                # 2026-10-14 FX-1014-PXRENAV
                test_fx1014_px_renav,
                # 2026-11-18 FX-1118-QUIET + FX-1118-BROWSE
-               test_fx1118_quiet_window, test_fx1118_browse_mix):
+               test_fx1118_quiet_window, test_fx1118_browse_mix,
+               # 2026-11-20 FX-1120-STALE
+               test_fx1120_stale_tier):
         try:
             fn()
         except Exception as e:

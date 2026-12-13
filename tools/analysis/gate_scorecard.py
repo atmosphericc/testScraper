@@ -50,7 +50,9 @@ GATES = [
     ("G2 / WALL A  SHAPE BANK (the 11-06 drain fix)",
      "cred_wall2",
      "banked_replay past_limiter >=20 AND reached_pct in the ~29-43% band. "
-     "If >90% of admitted shots are page_signed -> CONFOUNDED = the bank was walled empty (Wall A failed).",
+     "If >90% of admitted shots are page_signed OR banked_stale -> the FRESH bank was walled empty (Wall A failed; "
+     "banked_stale = FX-1120-STALE aged sets standing in for page_signed -- read their own reached_pct vs page_signed, "
+     "and q.py cred_stale_age for the age curve).",
      8),
     ("G3  FAST_SELLING (first place-order window-age)",
      "first_po_age",

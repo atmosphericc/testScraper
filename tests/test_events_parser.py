@@ -1295,6 +1295,39 @@ def shot_with(ident, tc, t0, cred_lines, status=429, key=A2C, rt=120):
     return [fire(tc)] + cred_lines + resp(t0 + rt, status, key) + [chain(ident, status, t0, rt)]
 
 
+def cred_stale(ident, ep_ms, age=1240):
+    """v9 FX-1120-STALE: a REPLAY line whose set came from the bank's STALE tier (` tier=stale` right before the
+    bank summary, which itself carries the tier's own counters after stale=)."""
+    m = (f"[HARVEST/{ident}] REPLAY on main shot: banked set age={age}s tokens=6 a0=no src_tcin=21516452 "
+         f"hdr_bytes=13757 (cookie=5152 shape=8078 a0=0) tier=stale | bank=0/6 newest_age=- harvested=50 replayed=5 "
+         f"expired=44 stale=0 stale_tier=7/60 st_replayed=1")
+    return [m, L(ep_ms, m)]
+
+
+def test_v9_stale_cred():
+    """v9 (2026-11-20, FX-1120-STALE): a ` tier=stale` REPLAY line files its shot as cred_source banked_stale with
+    the set age as bank_age_s; an untagged REPLAY line is still banked_replay; the harvest row keeps every field;
+    the bank counters before the stale_tier suffix are read as before."""
+    check('v9_parser_version', ev.PARSER_VERSION >= 9, ev.PARSER_VERSION)
+    base = [POOL, flip(TC, 1, T, 1)]
+    lines = base + [race(TC, ['primary', 'business', 'alt-1'])]
+    lines += shot_with('primary', TC, T + 47, cred_stale('primary', T + 42, age=1240), status=401, key='-')
+    lines += shot_with('business', TC, T + 50, cred('business', T + 44, age=12))
+    lines += shot_with('alt-1', TC, T + 55, hv_empty('alt-1', T + 49))
+    res = parse(lines)
+    hv, sh = res['harvest'], res['shots']
+    check('v9_cred_sources', [(s['cred_source'], s['cred_detail'], s['bank_age_s']) for s in sh] ==
+          [('banked_stale', 'replay', 1240), ('banked_replay', 'replay', 12), ('page_signed', 'empty', None)], sh)
+    check('v9_stale_shot_is_wall2', sh[0]['gate'] == 'wall2_denied' and sh[0]['ident'] == 'primary', sh[0])
+    st = hv[0]
+    check('v9_stale_harvest_row', (st['event'], st['set_age_s'], st['tokens'], st['a0'], st['hdr_bytes'], st['cookie_bytes'],
+                                   st['a0_len'], st['bank_n'], st['bank_max'], st['newest_age_s'], st['c_harvested'],
+                                   st['c_replayed'], st['c_expired'], st['c_stale']) ==
+          ('replay', 1240, 6, 0, 13757, 5152, 0, 0, 6, None, 50, 5, 44, 0), st)
+    check('v9_harvest_rows_once_each', [r['acct'] for r in hv] == ['primary', 'business', 'alt-1'], hv)
+    check('v9_no_new_unparsed', check_of(res, 'cred_unclaimed') == '0', res.get('checks'))
+
+
 def exposure(ident, proxied='no'):
     return (f"[EXPOSURE] ident=W1/{ident} tcin=1010892076 kind=edge run_shots=1 run_s=0 win_age_s=0 "
             f"chrome_age_s=2674 proxied={proxied} resting=no")
@@ -2648,5 +2681,6 @@ if __name__ == "__main__":
     test_v7_real_format_drift()
     test_v7_store_and_cli()
     test_v7_limkey_query()
+    test_v9_stale_cred()
     print(f"\n=== {PASS}/{PASS + FAIL} passed ===")
     sys.exit(1 if FAIL else 0)

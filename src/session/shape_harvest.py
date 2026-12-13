@@ -71,6 +71,7 @@ from __future__ import annotations
 import math
 import os
 import random
+import threading
 import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -140,6 +141,24 @@ def _float(e, key, default, lo, hi):
     return max(lo, min(hi, v))
 
 
+def _finite_or(v, default):
+    """nan / inf must mean the default, never a bound: fed to a min/max clamp, nan compares False
+    and returns the bound and inf clamps to the maximum, i.e. garbage would ARM a knob at its max."""
+    try:
+        return float(v) if math.isfinite(float(v)) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _float_finite(e, key, default, lo, hi):
+    """_float with the finiteness check BEFORE the clamp (see _finite_or)."""
+    try:
+        v = _finite_or(str(e.get(key, default)).strip(), default)
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
+
+
 def config(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     e = os.environ if env is None else env
     return {
@@ -147,6 +166,25 @@ def config(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         "tcins": harvest_tcins(e),
         "bank": _int(e, "TARGET_HARVEST_BANK", 3, 1, 10),
         "ttl_s": _float(e, "TARGET_HARVEST_TTL_S", 300.0, 30.0, 900.0),
+        # 2026-11-20 FX-1120-STALE (default 0 = OFF = byte-identical bank). A second, STALE tier of the
+        # bank: sets that leave the fresh tier (TTL / replay cap / capacity eviction) are kept until they
+        # are stale_tier_s old (counted from mint) and used ONLY when the fresh tier has nothing -- the shot that would
+        # otherwise go page_signed (reaches the cart service 1/284 = ~0.4% home lifetime, 1/45 since 09-20;
+        # 0 carts ever) carries an aged real-click
+        # set instead. WHY: on 11-06 the harvest minted ~470 sets 02:00-04:59, a PX wall stopped it at
+        # 04:34, the bank was empty within 300 s, and the 258 shots the edge admitted 05:00-07:59 ALL
+        # fired page_signed -> 0 carts. Whether Shape accepts a set older than 300 s is UNMEASURED on
+        # Target (no set older than 299 s has ever been replayed; inside the cap acceptance shows no
+        # decay by age: <60 s 46/170, 60-120 s 10/23, 120-180 s 5/11). External evidence is split:
+        # Refract "usually 10-15 minutes ... 10 minutes is our safe maximum" / "set expiry 300-600 s";
+        # Hayha "no specific expiration ... hours or even minutes" (docs/CLAIMS.md C-1120-02). So this is
+        # a PRE-REGISTERED EXPERIMENT, not a proven fix: stale replays log ` tier=stale` on the REPLAY line
+        # and the event store files them as cred_source=banked_stale, so cred_wall2 reads their Shape
+        # pass rate by age against page_signed (the control they replace). Fresh sets are always
+        # preferred; harvest refill logic reads the fresh tier only (count/need/newest_age unchanged);
+        # a Chrome relaunch flushes both tiers. Kill: TARGET_HARVEST_STALE_TIER_S=0.
+        "stale_tier_s": _float_finite(e, "TARGET_HARVEST_STALE_TIER_S", 0.0, 0.0, 43200.0),
+        "stale_tier_n": _int(e, "TARGET_HARVEST_STALE_TIER_N", 12, 1, 60),
         "interval_s": _float(e, "TARGET_HARVEST_INTERVAL_S", 40.0, 10.0, 600.0),
         # 2026-11-18 FX-1118-QUIET: restrict harvest to a daily ACTIVE window (local "HHMM-HHMM",
         # may wrap midnight) so it does NOT maintain a hot bank 24/7 -- the 24/7 PDP traffic is what
@@ -441,7 +479,8 @@ def merge_replay_headers(request_headers: Dict[str, str],
 class ShapeBank:
     """LIFO bank of harvested header sets with TTL pruning."""
 
-    def __init__(self, size: int = 3, ttl_s: float = 300.0):
+    def __init__(self, size: int = 3, ttl_s: float = 300.0,
+                 stale_tier_s: float = 0.0, stale_tier_n: int = 12):
         self.size = max(1, int(size))
         self.ttl_s = float(ttl_s)
         self._items: Deque[Dict[str, Any]] = deque()
@@ -449,14 +488,100 @@ class ShapeBank:
         self.replayed = 0
         self.expired = 0
         self.stale = 0           # sets discarded because they were past the replay cap
+        # 2026-11-20 FX-1120-STALE: the stale tier (see config()). 0 = off = every path below is
+        # byte-identical to the pre-11-20 bank; the deque simply never receives anything.
+        self.stale_tier_s = min(43200.0, max(0.0, _finite_or(stale_tier_s, 0.0)))
+        try:
+            _n = int(_finite_or(stale_tier_n, 12.0)) if stale_tier_n is not None else 12
+        except (TypeError, ValueError, OverflowError):
+            _n = 12
+        self.stale_tier_n = max(1, min(60, _n))
+        self._stale: Deque[Dict[str, Any]] = deque()
+        # The manager's race thread reads the bank (harvest_set_ready -> newest_age -> prune) while
+        # the event loop pushes / pops, and prune now MOVES sets between tiers. One re-entrant lock
+        # covers every mutation of BOTH deques (verifier R1: an unlocked pick-then-swap in prune let
+        # two threads demote the same expired set twice, or re-demote a set after clear()). The
+        # common shot path (fresh set present) costs one uncontended acquisition.
+        self._lock = threading.RLock()
+        self._stale_lock = self._lock          # alias kept for readers of the first build
+        self.stale_tier_banked = 0      # sets demoted into the stale tier
+        self.stale_tier_replayed = 0    # stale sets that rode a shot
+        self.stale_tier_expired = 0     # stale sets dropped (age / capacity / flush)
+        self.last_clear_stale = 0       # stale sets dropped by the most recent clear()
+
+    # -- stale tier (FX-1120-STALE) ------------------------------------------------------------
+    def _demote(self, entries, now: float) -> None:
+        """Move sets that just left the fresh tier into the stale tier (oldest first so the
+        deque stays age-ordered, freshest at the right). No-op while the tier is off."""
+        if self.stale_tier_s <= 0 or not entries:
+            return
+        with self._lock:
+            for it in sorted(entries, key=lambda i: i["ts"]):
+                if it.get("tier") == "stale":
+                    continue                    # already demoted (belt next to the lock: never twice)
+                if now - it["ts"] > self.stale_tier_s:
+                    self.stale_tier_expired += 1
+                    continue
+                it["tier"] = "stale"
+                self._stale.append(it)
+                self.stale_tier_banked += 1
+            self._prune_stale_locked(now)
+
+    def _prune_stale_locked(self, now: float) -> int:
+        """Caller holds _lock."""
+        if self.stale_tier_s <= 0 or not self._stale:
+            return 0
+        before = len(self._stale)
+        self._stale = deque(i for i in self._stale if now - i["ts"] <= self.stale_tier_s)
+        while len(self._stale) > self.stale_tier_n:
+            self._stale.popleft()           # drop the OLDEST when over capacity
+        dropped = before - len(self._stale)
+        self.stale_tier_expired += dropped
+        return dropped
+
+    def _pop_stale(self, now: float, prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
+        """The least-aged stale set within stale_tier_s, or None (also None while the tier is off).
+        prefer_no_a0 mirrors the fresh tier's rule: the least-aged set WITHOUT -a0 first."""
+        if self.stale_tier_s <= 0:
+            return None
+        with self._lock:
+            self._prune_stale_locked(now)
+            if not self._stale:
+                return None
+            entry = None
+            if prefer_no_a0:
+                for idx in range(len(self._stale) - 1, -1, -1):
+                    if not self._stale[idx]["a0"]:
+                        entry = self._stale[idx]
+                        del self._stale[idx]
+                        break
+            if entry is None:
+                entry = self._stale.pop()       # LIFO: the least-aged stale set
+            entry["tier"] = "stale"
+            self.stale_tier_replayed += 1
+            return entry
+
+    def stale_count(self, now: Optional[float] = None) -> int:
+        now = time.time() if now is None else now
+        if self.stale_tier_s <= 0:
+            return 0
+        with self._lock:
+            self._prune_stale_locked(now)
+            return len(self._stale)
 
     def prune(self, now: Optional[float] = None) -> int:
         now = time.time() if now is None else now
-        before = len(self._items)
-        self._items = deque(i for i in self._items if now - i["ts"] <= self.ttl_s)
-        dropped = before - len(self._items)
-        self.expired += dropped
-        return dropped
+        with self._lock:
+            before = len(self._items)
+            kept = deque()
+            gone = []
+            for i in self._items:
+                (kept if now - i["ts"] <= self.ttl_s else gone).append(i)
+            self._items = kept
+            dropped = before - len(self._items)
+            self.expired += dropped
+            self._demote(gone, now)
+            return dropped
 
     def push(self, headers: Dict[str, str], meta: Optional[Dict[str, Any]] = None,
              now: Optional[float] = None) -> bool:
@@ -464,16 +589,19 @@ class ShapeBank:
         if not toks:
             return False
         now = time.time() if now is None else now
-        self.prune(now)
-        entry = {"headers": dict(headers), "tokens": toks, "ts": now,
-                 "a0": any(str(k).lower().endswith("-a0") for k in toks),
-                 "meta": dict(meta or {})}
-        self._items.append(entry)
-        while len(self._items) > self.size:
-            self._items.popleft()          # drop the OLDEST when over capacity
-            self.expired += 1
-        self.harvested += 1
-        return True
+        with self._lock:
+            self.prune(now)
+            entry = {"headers": dict(headers), "tokens": toks, "ts": now,
+                     "a0": any(str(k).lower().endswith("-a0") for k in toks),
+                     "meta": dict(meta or {}), "tier": "fresh"}
+            self._items.append(entry)
+            gone = []
+            while len(self._items) > self.size:
+                gone.append(self._items.popleft())          # drop the OLDEST when over capacity
+                self.expired += 1
+            self._demote(gone, now)
+            self.harvested += 1
+            return True
 
     @staticmethod
     def max_replay_age() -> float:
@@ -489,43 +617,57 @@ class ShapeBank:
     def pop_fresh(self, now: Optional[float] = None,
                   prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
         now = time.time() if now is None else now
-        self.prune(now)
-        if not self._items:
-            return None
-        _max_age = self.max_replay_age()
-        if prefer_no_a0:
-            # 2026-09-13: the freshest REPLAYABLE set without -a0 (a first-click set)
-            # beats a fresher bloated one; plain LIFO below when every replayable
-            # set carries -a0. A stale-only bank still falls through to the discard.
-            for idx in range(len(self._items) - 1, -1, -1):
-                it = self._items[idx]
-                if not it["a0"] and (_max_age <= 0 or (now - it["ts"]) <= _max_age):
-                    del self._items[idx]
-                    self.replayed += 1
-                    return it
-        if _max_age > 0 and (now - self._items[-1]["ts"]) > _max_age:
-            # 2026-09-09 (audit finding #1): the freshest set is past the replay
-            # cap, so every older one is too. Until today they STAYED in the bank,
-            # which kept need()==0, so the loop never re-clicked and every shot
-            # for ~200 s of each 300 s cycle went page-signed while logging
-            # "bank EMPTY" at 3/3. Discard them so the refill fires.
-            n = len(self._items)
-            self._items.clear()
-            self.stale += n          # counted as stale, not double-counted as expired
-            return None
-        entry = self._items.pop()          # LIFO: freshest set for the shot
-        self.replayed += 1
-        return entry
+        with self._lock:
+            self.prune(now)
+            if not self._items:
+                return self._pop_stale(now, prefer_no_a0)     # FX-1120-STALE: None while the tier is off
+            _max_age = self.max_replay_age()
+            if prefer_no_a0:
+                # 2026-09-13: the freshest REPLAYABLE set without -a0 (a first-click set)
+                # beats a fresher bloated one; plain LIFO below when every replayable
+                # set carries -a0. A stale-only bank still falls through to the discard.
+                for idx in range(len(self._items) - 1, -1, -1):
+                    it = self._items[idx]
+                    if not it["a0"] and (_max_age <= 0 or (now - it["ts"]) <= _max_age):
+                        del self._items[idx]
+                        self.replayed += 1
+                        return it
+            if _max_age > 0 and (now - self._items[-1]["ts"]) > _max_age:
+                # 2026-09-09 (audit finding #1): the freshest set is past the replay
+                # cap, so every older one is too. Until today they STAYED in the bank,
+                # which kept need()==0, so the loop never re-clicked and every shot
+                # for ~200 s of each 300 s cycle went page-signed while logging
+                # "bank EMPTY" at 3/3. Discard them so the refill fires.
+                n = len(self._items)
+                gone = list(self._items)
+                self._items.clear()
+                self._demote(gone, now)  # FX-1120-STALE: past the cap but maybe still usable
+                got = self._pop_stale(now, prefer_no_a0)
+                if got is None:
+                    self.stale += n      # discarded (nothing usable came back): counted as stale, not expired
+                return got
+            entry = self._items.pop()          # LIFO: freshest set for the shot
+            self.replayed += 1
+            return entry
 
     def clear(self) -> int:
         """Drop every banked set (counted as expired) and return how many were
         dropped. 2026-09-16 HV-1 (TARGET_HARVEST_FLUSH_ON_RELAUNCH): sets minted
         by a Chrome that was just killed must not be replayed on its successor
-        (INFRA-4: a 62 s-old set from the previous Chrome rode a real shot)."""
-        n = len(self._items)
-        self._items.clear()
-        self.expired += n
-        return n
+        (INFRA-4: a 62 s-old set from the previous Chrome rode a real shot).
+        FX-1120-STALE: the stale tier is flushed too (same Chrome, same rule);
+        the return value counts the fresh tier only (callers log it as before)."""
+        with self._lock:
+            n = len(self._items)
+            self._items.clear()
+            self.expired += n
+            ns = 0
+            if self.stale_tier_s > 0:
+                ns = len(self._stale)
+                self._stale.clear()
+                self.stale_tier_expired += ns
+            self.last_clear_stale = ns
+            return n
 
     def refill_wanted(self, now: Optional[float] = None) -> bool:
         """True when the loop should click: room in the bank, OR the freshest
@@ -555,9 +697,14 @@ class ShapeBank:
     def summary(self, now: Optional[float] = None) -> str:
         age = self.newest_age(now)
         age_s = "-" if age is None else f"{age:.0f}s"
-        return (f"bank={self.count(now)}/{self.size} newest_age={age_s} "
-                f"harvested={self.harvested} replayed={self.replayed} expired={self.expired} "
-                f"stale={self.stale}")
+        s = (f"bank={self.count(now)}/{self.size} newest_age={age_s} "
+             f"harvested={self.harvested} replayed={self.replayed} expired={self.expired} "
+             f"stale={self.stale}")
+        if self.stale_tier_s > 0:
+            # FX-1120-STALE: appended ONLY while the tier is on (the pre-11-20 line is byte-identical
+            # otherwise; the event-store BANK_TAIL regex reads the counters before this suffix).
+            s += f" stale_tier={self.stale_count(now)}/{self.stale_tier_n} st_replayed={self.stale_tier_replayed}"
+        return s
 
 
 # --------------------------------------------------------------------------- #

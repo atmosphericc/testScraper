@@ -254,7 +254,7 @@ import time
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-PARSER_VERSION = 8       # 2026-10-23 v8: gate 'wall1_keyless' (a seen 429 with no tgt-cart-error-key; post-run FS-2); v7 2026-10-16: limkey + warm_dummy tables
+PARSER_VERSION = 9       # 2026-11-20 v9: cred_source 'banked_stale' (REPLAY line ` tier=stale`, FX-1120-STALE); 2026-10-23 v8: gate 'wall1_keyless' (a seen 429 with no tgt-cart-error-key; post-run FS-2); v7 2026-10-16: limkey + warm_dummy tables
 #                          (2026-10-15 v6: lock_events table ([PURCHASE_LOCK] start / complete, INS-LAG-1015))
 #                          (2026-10-15 v5: harvest table -- [HARVEST] CAPTURED / pre-shot / REPLAY / EMPTY / STALE bank lines)
 #                          (2026-10-06 v4: gate_events also carry the FX-1006 dispatch markers + run diagnostics)
@@ -394,7 +394,10 @@ HV_PRESHOT = re.compile(r'\[HARVEST/(?P<acct>[\w-]+)\] pre-shot (?=bank=)')
 HV_KV = re.compile(r'\b([a-z][a-z_0-9]*)=(yes|no|-?\d+)(?![\w-])')
 HV_REPLAY_ON = re.compile(r'\breplay=(on|off)\b', re.I)
 HV_REPLAY_DET = re.compile(r' tokens=(?P<tok>\d+) a0=(?P<a0>yes|no)(?: src_tcin=\S+)? hdr_bytes=(?P<hb>\d+) '
-                           r'\(cookie=(?P<ck>\d+) shape=\d+ a0=(?P<a0b>\d+)\)')
+                           r'\(cookie=(?P<ck>\d+) shape=\d+ a0=(?P<a0b>\d+)\)(?: tier=(?P<tier>stale|fresh))?')
+# v9 (2026-11-20, FX-1120-STALE): a REPLAY line carrying ` tier=stale` (the set came from the bank's stale
+# tier because the fresh tier was empty) files the shot as cred_source 'banked_stale' (cred_detail 'replay'),
+# so cred_wall2 reads aged-set Shape acceptance against page_signed -- the shots it replaces.
 # v6 (2026-10-15, INS-LAG-1015): session_manager.py set_purchase_in_progress() -- logger form only
 LOCK_RE = re.compile(r'\[PURCHASE_LOCK\] Purchase (?:(?P<st>started - validation paused)'
                      r'|(?P<cp>complete - validation resumed))')
@@ -1001,6 +1004,8 @@ class RunParser:
             if d:
                 ex.update(tokens=int(d.group('tok')), a0=_bool(d.group('a0')), hdr_bytes=int(d.group('hb')),
                           cookie_bytes=int(d.group('ck')), a0_len=int(d.group('a0b')))
+                if d.group('tier') == 'stale':
+                    src = 'banked_stale'                     # v9 FX-1120-STALE
         self._add('cred', acct=m.group('acct'), src=src, det=det, age=_int(m.group('age')), **ex)
         return True
 

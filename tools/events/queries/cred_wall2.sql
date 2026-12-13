@@ -18,6 +18,19 @@
 --                     admitted shot used the fallback Shape rejects ~99%; the 401 rate is the page_signed
 --                     base rate, NOT measured Shape hardening. (run_20261106_001109 returns this: 273/273.)
 --   INCONCLUSIVE      otherwise (too few admitted banked_replay shots to read a rate).
+--
+-- 2026-11-20 FX-1120-STALE (pre-registered): a third row, cred_source = banked_stale = a shot that carried a set
+-- from the bank's STALE tier: a set that LEFT the fresh tier -- aged past the 300 s TTL/cap, or (rarely) evicted by
+-- capacity while still inside it -- used because the fresh tier was empty, so without the tier this shot would have
+-- been page_signed. NOTE a banked_stale shot is therefore not always >300 s old: read the age question from
+-- `q.py cred_stale_age` (its a<300 bucket is the capacity-evicted case), and read THIS pooled row as "what the shots
+-- that would have been page_signed did instead". The readout compares banked_stale against page_signed, the control
+-- it replaces; a night where page_signed + banked_stale together exceed 90% of the admitted shots is still a
+-- walled-empty FRESH bank (Wall A failed) even when the stale sets pass:
+--   KEEP   banked_stale past_limiter >= 20 AND reached_pct clearly above page_signed's (~0.4%, 1/284 home lifetime)
+--   KILL   reached_pct ~= page_signed's at n >= 20, OR any 403 / 431 / 503 / PX escalation on banked_stale shots
+--   NO DATA  past_limiter < 20 (the edge did not admit enough stale-carrying shots to read).
+-- Age curve: `q.py cred_stale_age` bins banked_stale by bank_age_s (300-600 / 600-900 / 900-1800 / 1800-3600 / >3600).
 SELECT COALESCE(s.cred_source, '?') AS cred_source,
        SUM(s.gate IN ('wall2_denied', 'admitted_fs', 'cart', 'inventory', 'cart_limit')) AS past_limiter,
        SUM(s.gate = 'wall2_denied') AS w2_denied,

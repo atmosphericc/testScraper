@@ -2051,7 +2051,9 @@ class PurchaseExecutor:
         # ATCs ever carried the -a0 chunk). See src/session/shape_harvest.py.
         # Default OFF = exact prior behaviour; the bat arms it.
         self._harvest_cfg: Dict[str, Any] = _shape_harvest.config()
-        self._shape_bank = _shape_harvest.ShapeBank(self._harvest_cfg['bank'], self._harvest_cfg['ttl_s'])
+        self._shape_bank = _shape_harvest.ShapeBank(self._harvest_cfg['bank'], self._harvest_cfg['ttl_s'],
+                                                    stale_tier_s=self._harvest_cfg.get('stale_tier_s', 0.0),
+                                                    stale_tier_n=self._harvest_cfg.get('stale_tier_n', 12))
         self._harvest_replay_on: bool = bool(self._harvest_cfg['enabled'] and self._harvest_cfg['replay'])
         self._harvest_tab = None
         self._harvest_browser_ref = None
@@ -4400,18 +4402,26 @@ class PurchaseExecutor:
         if not _non_shape_req.issubset(_merged_names):
             self._harvest_log(f"merge dropped request headers {sorted(_non_shape_req - _merged_names)} — shot goes page-signed")
             return None
+        # FX-1120-STALE: a set from the stale tier (fresh tier was empty) is tagged on the REPLAY line
+        # (` tier=stale` right before the bank summary) so the event store files the shot as
+        # cred_source=banked_stale and the readout can split it from fresh banked_replay.
+        _stale_tier = (entry.get('tier') == 'stale')
         if label == 'main':
             self._harvest_win['replayed'] += 1
             if entry['a0']:
                 self._harvest_win['a0'] += 1
+            if _stale_tier:
+                self._harvest_win['st_replay'] = int(self._harvest_win.get('st_replay', 0)) + 1
         age = time.time() - entry['ts']
         _hb = _shape_harvest.header_bytes(merged)
         self._harvest_last_replay = {'ts': time.time(), 'age': age, 'a0': entry['a0'], 'label': label,
-                                     'bytes': _hb['total'], 'cookie': _hb['cookie'], 'a0_len': _hb['a0']}
+                                     'bytes': _hb['total'], 'cookie': _hb['cookie'], 'a0_len': _hb['a0'],
+                                     'tier': 'stale' if _stale_tier else 'fresh'}
         self._harvest_log(f"REPLAY on {label} shot: banked set age={age:.0f}s tokens={len(entry['tokens'])} "
                           f"a0={'yes' if entry['a0'] else 'no'} src_tcin={entry['meta'].get('tcin', '?')} "
-                          f"hdr_bytes={_hb['total']} (cookie={_hb['cookie']} shape={_hb['shape']} a0={_hb['a0']}) "
-                          f"| {self._shape_bank.summary()}")
+                          f"hdr_bytes={_hb['total']} (cookie={_hb['cookie']} shape={_hb['shape']} a0={_hb['a0']})"
+                          + (" tier=stale" if _stale_tier else "")
+                          + f" | {self._shape_bank.summary()}")
         return [cdp.fetch.HeaderEntry(name=k, value=v) for k, v in merged]
 
     async def _harvest_capture_and_block(self, tab, event, url: str) -> None:
@@ -4950,9 +4960,11 @@ class PurchaseExecutor:
             if getattr(self.session_manager, 'browser', None) is ref:
                 return 0
             n = self._shape_bank.clear()
-            if n:
+            ns = int(getattr(self._shape_bank, 'last_clear_stale', 0) or 0)   # FX-1120-STALE: stale tier too
+            if n or ns:
                 self._harvest_log(f"bank FLUSHED on relaunch ({where}): dropped {n} set(s) minted by the "
-                                  f"previous Chrome | {self._shape_bank.summary()}")
+                                  f"previous Chrome" + (f" + {ns} stale-tier set(s)" if ns else "")
+                                  + f" | {self._shape_bank.summary()}")
             return n
         except Exception:
             return 0
@@ -5829,7 +5841,10 @@ class PurchaseExecutor:
                     w = self._harvest_win
                     _rs = self._harvest_reserve_stats if cfg.get('reserve') else None
                     self._harvest_log(f"window census: shots={w['shots']} replayed={w['replayed']} a0={w['a0']} "
-                                      f"stale={w['stale']} | {self._shape_bank.summary()}"
+                                      f"stale={w['stale']}"
+                                      + (f" st_replay={int(w.get('st_replay', 0))}"
+                                         if getattr(self._shape_bank, 'stale_tier_s', 0) > 0 else "")
+                                      + f" | {self._shape_bank.summary()}"
                                       + (f" | reserve opens={_rs['opens']} captured={_rs['captured']} "
                                          f"oversized={_rs['oversized']} dead={_rs['dead']} clicks={_rs['clicks']}"
                                          if _rs else ''))
