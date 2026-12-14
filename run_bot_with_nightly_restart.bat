@@ -1934,6 +1934,19 @@ REM  ensure_armed.LOGIN_ENV), NOT hand_login*.bat, NOT the in-bot credential rel
 REM  TARGET_RELOGIN_MAX_PER_6H=0). Log: grep "PASSKEY" logs\relogin.log. KILL: the literal value 0 (deleting this line
 REM  leaves the gate's logins ON through their own default).
 set RELOGIN_PASSKEY_SUPPRESS=1
+REM  FX-1214-ENTRY (2026-12-14): RELOGIN_SIGNIN_RECOVER=1 cures "username field NOT found". CAUSE (MEASURED in lab runs on a
+REM  cookie-less profile, nothing typed): Target's sign-in page only renders when the browser holds a login-session cookie, which
+REM  gsp.target.com auth_codes sets when you arrive through /account or the homepage "Sign in or create account" button. relogin_one
+REM  opens the sign-in URL directly; without that cookie the page loads and then sends the browser to the homepage with the sign-in
+REM  flyout open. It only ever worked because full_signout's verify had already gone through /account and auth_codes to /login:
+REM  relogin.log, 0 of 159 scripted logins missed the field after a SIGNED OUT verify, 21 of 27 after STILL HAS SESSION. With the
+REM  flag on, a missing username field starts an UNTYPED, time-bounded ladder (about 100 s worst case): /account, else the flyout
+REM  button, then the normal sign-in URL is reopened so the page is the usual variant (keep-me-signed-in present). A PX challenge
+REM  on the page ends the ladder at once. SCOPE: every login() call that inherits this env: this wrapper's relogin passes, the
+REM  gate (all_members.py defaults it to 1 by itself), an exit-87 ensure_armed, and the in-bot credential relogin (dormant while
+REM  TARGET_RELOGIN_MAX_PER_6H=0). NOT the scheduled ensure_armed logins, NOT hand_login*.bat. Log: grep "recover" in
+REM  logs\relogin.log. KILL: the literal value 0.
+set RELOGIN_SIGNIN_RECOVER=1
 set TARGET_ALLMEMBER_RETRY_DELAY_S=120
 REM  TARGET_ALLMEMBER_BUDGET_S=720 (2026-12-10 verifier follow-up): gate time per wrapper START, shared by its
 REM  phases (start or exit87, then dead; the dead phase spends only what the gate has left, state\all_member_budget.json,

@@ -797,6 +797,8 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
             env.setdefault("RELOGIN_SIGNOUT_HARD", os.environ.get("RELOGIN_SIGNOUT_HARD", "1"))
             # FX-1214-PASSKEY: same rule -- no Windows "Choose a passkey" dialog on the gate's typed logins
             env.setdefault("RELOGIN_PASSKEY_SUPPRESS", os.environ.get("RELOGIN_PASSKEY_SUPPRESS", "1"))
+            # FX-1214-ENTRY: recover a bounced sign-in page (no login-session cookie) without typing
+            env.setdefault("RELOGIN_SIGNIN_RECOVER", os.environ.get("RELOGIN_SIGNIN_RECOVER", "1"))
             emit(f"[ALLMEMBER] {a}: scripted forced login, attempt {used[a]}/{max_att} (home IP, hand-login env)")
             # floor 60 s: a login started with less than that left still gets a workable timeout, so the gate
             # overruns the budget by at most 60 s (the bat comment's worst case counts it)

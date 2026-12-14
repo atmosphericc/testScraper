@@ -550,6 +550,92 @@ async def reveal_password(tab) -> bool:
     return False
 
 
+# FX-1214-ENTRY (RELOGIN_SIGNIN_RECOVER=1, default OFF = the pre-12-14 sequence exactly).
+# CAUSE of "username field NOT found" [MEASURED 2026-12-14 in lab runs on a cookie-less alt-1 profile, nothing typed;
+# the lab logs are not in relogin.log]: Target's sign-in page only renders when the browser holds a `login-session`
+# cookie, and that cookie is created by gsp.target.com/gsp/authentications/v1/auth_codes, which /account (or the
+# homepage's "Sign in or create account" button) navigates through before it lands on /login. A browser WITHOUT it
+# that opens the sign-in URL directly gets /login 200 and is then sent to the homepage with the sign-in flyout open.
+# login() opens that URL directly, so it only worked when full_signout's verify had already gone
+# /account -> auth_codes -> /login ("SIGNED OUT": 0 of 159 scripted logins missed the field); after "STILL HAS
+# SESSION" (21 of 27 missed it) the hand-off had not finished inside the 3 s wait, or the hard clear wiped the cookie.
+# Recovery, all untyped and time-bounded (~100 s worst case): get the cookie through /account, else through the
+# flyout button, then REOPEN the normal sign-in URL so the page is the usual variant (a flyout-entered page has no
+# keep-me-signed-in checkbox); only if that reopen bounces again is the rung's own page used.
+# Also read by the in-bot credential relogin (session_manager calls login()), dormant while TARGET_RELOGIN_MAX_PER_6H=0.
+_USER_CSS_FIRST = 'input[name="username"], input#username'
+_USER_CSS_REST = 'input[type="email"], input[autocomplete="username"], input[name="email"]'
+_SIGNIN_URL = ("https://www.target.com/login?client_id=ecom-web-1.0.0"
+               "&ui_namespace=ui-default&actions=create_session_request_username")
+
+
+def _signin_recover_on() -> bool:
+    return os.environ.get("RELOGIN_SIGNIN_RECOVER", "0").strip() == "1"
+
+
+async def _poll_username(tab, secs: float):
+    """The username input within ~secs of wall clock (each look is itself bounded), else None. Same selectors as
+    the old search, same preference: name=username / #username before the generic ones."""
+    end = time.monotonic() + max(1.0, float(secs))
+    while True:
+        for css in (_USER_CSS_FIRST, _USER_CSS_REST):
+            try:
+                el = await asyncio.wait_for(_find_input(tab, (css,), timeout=1), timeout=4)
+            except Exception:
+                el = None
+            if el:
+                return el
+        if time.monotonic() >= end:
+            return None
+        await asyncio.sleep(0.5)
+
+
+async def _recover_signin_entry(tab):
+    """The username input, or None. Types nothing. Every step is bounded and wrapped."""
+    async def _ev(js, default):
+        try:
+            return await asyncio.wait_for(tab.evaluate(js), timeout=5)
+        except Exception:
+            return default
+
+    async def _at():
+        return _url_origin_path(await _ev("String(location.href||'')", "?"))
+
+    async def _rung(name):
+        if name == "account":
+            await asyncio.wait_for(tab.get("https://www.target.com/account"), timeout=20)
+            return await _poll_username(tab, 12)
+        if not await asyncio.wait_for(_click_button_by_text(tab, "sign in or create account"), timeout=8):
+            log("LOGIN", "recover flyout: no 'Sign in or create account' button on this page")
+            return None
+        return await _poll_username(tab, 10)
+
+    log("LOGIN", f"sign-in URL did not show the username field (at={await _at()}) -- recovering the sign-in entry")
+    if await _ev("!!document.querySelector('#px-captcha,[id^=\"px-captcha\"],[class*=\"px-captcha\"]')", False):
+        log("LOGIN", "recover: a PX challenge is on the page -- not touching it")
+        return None
+    for rung in ("account", "flyout"):
+        try:
+            el = await _rung(rung)
+            log("LOGIN", f"recover {rung}: username field {'FOUND' if el else 'still missing'} (at={await _at()})")
+            if not el:
+                continue
+            # the login-session cookie exists now: reopen the normal URL so the page is the usual variant
+            await asyncio.wait_for(tab.get(_SIGNIN_URL), timeout=20)
+            el = await _poll_username(tab, 8)
+            log("LOGIN", f"recover {rung}: normal sign-in URL reopened, username field "
+                         f"{'FOUND' if el else 'still missing'} (at={await _at()})")
+            if el:
+                return el
+            el = await _rung(rung)       # the reopen bounced again: use the rung's own page
+            if el:
+                log("LOGIN", f"recover {rung}: using the page the {rung} step opened")
+                return el
+        except Exception as e:
+            log("LOGIN", f"recover {rung}: {type(e).__name__} -- next step")
+    return None
+
+
 async def login(tab, email, password) -> bool:
     global _LAST_FAIL_KIND, _USERNAME_TYPED, _PW_SUBMITTED
     _LAST_FAIL_KIND = ""
@@ -558,8 +644,12 @@ async def login(tab, email, password) -> bool:
                   "&ui_namespace=ui-default&actions=create_session_request_username")
     await asyncio.sleep(3.5)
 
-    ef = await _find_input(tab, ('input[name="username"]', 'input#username', 'input[type="email"]',
-                                 'input[autocomplete="username"]', 'input[name="email"]'), timeout=6)
+    if _signin_recover_on():
+        # FX-1214-ENTRY: a wall-clock 8 s search over the same selectors, then the untyped ladder
+        ef = await _poll_username(tab, 8) or await _recover_signin_entry(tab)
+    else:
+        ef = await _find_input(tab, ('input[name="username"]', 'input#username', 'input[type="email"]',
+                                     'input[autocomplete="username"]', 'input[name="email"]'), timeout=6)
     if not ef:
         log("LOGIN", "username field NOT found")
         await _stall_probe(tab, "username-missing")     # 12-13: what page was it? (nothing typed yet)

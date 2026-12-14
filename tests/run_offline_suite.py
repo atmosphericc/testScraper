@@ -211,6 +211,7 @@ OFFLINE = [
     # bat wiring and the boot_check all_members row (fake runner; no browser, no network, temp-dir state).
     "test_allmember_1210",
     "test_passkey_suppress_1214",
+    "test_signin_recover_1214",
 ]
 
 # Hard markers of a test that starts a real browser / hits Target. A listed file that
