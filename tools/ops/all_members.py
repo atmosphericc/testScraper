@@ -795,6 +795,8 @@ def repair(root: Path | None = None, now: float | None = None, run=None, sleep=t
             # FX-1213-SIGNOUT: the gate's relogin_one call must carry the flag even from a scheduled task / second shell
             # (not in ea.LOGIN_ENV: test_ensure_armed_money_1019 diffs that env against HEAD, flag-off identical)
             env.setdefault("RELOGIN_SIGNOUT_HARD", os.environ.get("RELOGIN_SIGNOUT_HARD", "1"))
+            # FX-1214-PASSKEY: same rule -- no Windows "Choose a passkey" dialog on the gate's typed logins
+            env.setdefault("RELOGIN_PASSKEY_SUPPRESS", os.environ.get("RELOGIN_PASSKEY_SUPPRESS", "1"))
             emit(f"[ALLMEMBER] {a}: scripted forced login, attempt {used[a]}/{max_att} (home IP, hand-login env)")
             # floor 60 s: a login started with less than that left still gets a workable timeout, so the gate
             # overruns the budget by at most 60 s (the bat comment's worst case counts it)

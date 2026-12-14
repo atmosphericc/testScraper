@@ -210,6 +210,7 @@ OFFLINE = [
     # 2026-12-10: FX-1210-ALLMEMBER pre-launch member gate (tools/ops/all_members.py), relogin_one code/PX classifier,
     # bat wiring and the boot_check all_members row (fake runner; no browser, no network, temp-dir state).
     "test_allmember_1210",
+    "test_passkey_suppress_1214",
 ]
 
 # Hard markers of a test that starts a real browser / hits Target. A listed file that

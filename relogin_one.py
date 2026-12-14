@@ -157,6 +157,48 @@ _SIGNOUT_INCOMPLETE = False      # set by full_signout (flag on): still sessione
 _HARD_ORIGINS = ("https://www.target.com", "https://target.com", "https://gsp.target.com", "https://login.target.com")
 
 
+# FX-1214-PASSKEY (RELOGIN_PASSKEY_SUPPRESS=1, default OFF = no CDP WebAuthn call at all).
+# Target's sign-in page calls navigator.credentials.get(); Chrome hands that to Windows, which raises the
+# "Windows Security / Choose a passkey" dialog (CredentialUIBroker.exe) over the login on every typed login.
+# With the flag on, the login tab gets Chrome's virtual-authenticator environment plus ONE virtual platform
+# authenticator that never simulates user presence: the request stays inside Chrome and stays PENDING, exactly
+# as the unanswered Windows dialog leaves it, and the page still reads isUserVerifyingPlatformAuthenticatorAvailable
+# = true / isConditionalMediationAvailable = true (MEASURED 2026-12-14 on example.com, scratch profile:
+# flag off = 1 dialog, caps true/true, get() pending; this setup = 0 dialogs, caps true/true, get() pending;
+# enable alone = caps false/false; presence simulation on = NotAllowedError in 1 ms). Never raises, bounded.
+def _passkey_suppress_on() -> bool:
+    return os.environ.get("RELOGIN_PASSKEY_SUPPRESS", "0").strip() == "1"
+
+
+async def _suppress_passkey_dialog(tab, acc_id: str) -> bool:
+    if not _passkey_suppress_on():
+        return False
+    enabled = False
+    try:
+        from zendriver import cdp as _cdp
+        wa = _cdp.web_authn
+        await asyncio.wait_for(tab.send(wa.enable(enable_ui=False)), timeout=5)
+        enabled = True
+        await asyncio.wait_for(tab.send(wa.add_virtual_authenticator(wa.VirtualAuthenticatorOptions(
+            protocol=wa.AuthenticatorProtocol.CTAP2, transport=wa.AuthenticatorTransport.INTERNAL,
+            has_resident_key=True, has_user_verification=True, is_user_verified=True,
+            automatic_presence_simulation=False))), timeout=5)
+        log("INIT", f"{acc_id}: PASSKEY dialog suppressed (virtual authenticator, no presence)")
+        return True
+    except Exception as e:          # incl. asyncio.TimeoutError; a cancellation still propagates
+        # enable alone would leave the page reading "no passkey authenticator" (caps false/false): undo it, so a
+        # failure ends in the flag-off state (the Windows dialog may show), never in a third one
+        state = "not applied"
+        if enabled:
+            try:
+                await asyncio.wait_for(tab.send(wa.disable()), timeout=5)
+                state = "rolled back"
+            except Exception:
+                state = "ROLLBACK FAILED: page may read no passkey authenticator"
+        log("INIT", f"{acc_id}: PASSKEY suppress FAILED ({type(e).__name__}; {state}) -- login continues")
+        return False
+
+
 def _signout_hard_on() -> bool:
     return os.environ.get("RELOGIN_SIGNOUT_HARD", "0").strip() == "1"
 
@@ -691,6 +733,7 @@ async def relogin_account(acc: dict, force: bool = False, manual: bool = False) 
     browser = await uc.start(_cfg)
     try:
         tab = browser.tabs[0] if browser.tabs else await browser.get("about:blank")
+        await _suppress_passkey_dialog(tab, acc_id)     # FX-1214-PASSKEY: before any navigation; no-op with the flag off
         # Fingerprint spoofing can BACKFIRE on Target's Shape-protected login when the
         # spoofed Chrome build drifts from the real installed Chrome (stale _CHROME_BUILDS
         # vs a much newer Chrome = an incoherent UA/JA3 that Shape flags -> generic

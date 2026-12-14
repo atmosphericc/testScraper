@@ -81,6 +81,7 @@ MANIFEST_ARMED = {
     "TARGET_ALLMEMBER_CLEAR_SKIP": "1",
     "TARGET_ALLMEMBER_BOOT_LINE": "1",
     "RELOGIN_SIGNOUT_HARD": "1",  # ARMED 2026-12-13 (FX-1213-SIGNOUT): escalating sign-out + signout-incomplete probe; the gate's forced logins and the wrapper's own passes get it; ensure_armed's scheduled forced logins do NOT (deliberately not in LOGIN_ENV until the hard clear is seen to work live). Kill: 0.
+    "RELOGIN_PASSKEY_SUPPRESS": "1",  # ARMED 2026-12-14 (FX-1214-PASSKEY): CDP virtual authenticator on relogin_one's tab, no Windows passkey dialog; kill = the literal 0
     "TARGET_ALLMEMBER_REQUIRE_WAIT_S": "300",
     "TARGET_ALLMEMBER_REQUIRE_MAX_WAITS": "36",
     "TARGET_TOKEN_KEEPFRESH": "0",

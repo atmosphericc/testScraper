@@ -1920,6 +1920,20 @@ REM  The gate's forced logins (all_members.py sets it in their env) and the wrap
 REM  ensure_armed's scheduled forced logins (23:15 / 01:30 / exit-87) do NOT: it is deliberately not in ensure_armed.LOGIN_ENV
 REM  (scheduled-task runs have it OFF) until the hard clear has been seen to work live. Kill: 0.
 set RELOGIN_SIGNOUT_HARD=1
+REM  FX-1214-PASSKEY (2026-12-14): RELOGIN_PASSKEY_SUPPRESS=1 keeps the Windows Security "Choose a passkey" dialog off the
+REM  typed logins. WHY: primary has a passkey flow; ~2 s after its username is submitted Target calls navigator.credentials.get()
+REM  and Windows raises the dialog (CredentialUIBroker.exe) until the script's fallback click moves on (~10 s). relogin_one.py gives
+REM  the login tab a CDP virtual platform authenticator that never signals presence: the request stays pending inside Chrome, the
+REM  page reads the same passkey capabilities (true/true), no OS dialog. MEASURED 12-14: primary forced login flag off = 1 dialog,
+REM  flag on = 0 dialogs, both LOGGED IN with the same step timing (username advanced via native after ~11 s); business and alt-1
+REM  on = 0 dialogs, LOGGED IN (the ~11 s on primary's username step is the same either way: the dialog is cosmetic, it
+REM  does not cause it). SCOPE: every relogin_one.py browser this wrapper starts (refresh-only passes too, where no passkey
+REM  request is made), the gate's forced logins (all_members.py defaults it to 1 by itself) and an ensure_armed --mode exit87
+REM  started from here (inherits this env). NOT the SCHEDULED ensure_armed forced logins (23:15 / 01:30: not in
+REM  ensure_armed.LOGIN_ENV), NOT hand_login*.bat, NOT the in-bot credential relogin (session_manager, off while
+REM  TARGET_RELOGIN_MAX_PER_6H=0). Log: grep "PASSKEY" logs\relogin.log. KILL: the literal value 0 (deleting this line
+REM  leaves the gate's logins ON through their own default).
+set RELOGIN_PASSKEY_SUPPRESS=1
 set TARGET_ALLMEMBER_RETRY_DELAY_S=120
 REM  TARGET_ALLMEMBER_BUDGET_S=720 (2026-12-10 verifier follow-up): gate time per wrapper START, shared by its
 REM  phases (start or exit87, then dead; the dead phase spends only what the gate has left, state\all_member_budget.json,
