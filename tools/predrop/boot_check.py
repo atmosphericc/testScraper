@@ -407,7 +407,10 @@ def analyze_log(text: str, boot_ts: float, now: float, tcins, accounts, armed: d
                     add(mid, "FAIL", f"only {r}/{n} monitor sessions ready at boot", no, t)
             elif mid == "first_stats":
                 sweeps, rate, ok, e403, e429, other, sr, sc = m.groups()
-                bad = int(e403) > 0 or int(e429) > 0
+                # 2026-12-16: zero good reads = a BLIND monitor, whatever the error class
+                # (11-12: 85 "other" / 0 good read OK here; the sweep stayed blind all night).
+                blind = int(ok) == 0 and int(sweeps) >= 5
+                bad = int(e403) > 0 or int(e429) > 0 or blind
                 add(mid, "FAIL" if bad else "OK",
                     f"first STATS: sweeps={sweeps} {rate}/s 200={ok} 403={e403} 429={e429} other={other} sessions={sr}r/{sc}c", no, t)
             elif mid == "ground_truth":

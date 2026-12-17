@@ -18,6 +18,7 @@ survivor in this stack.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import random
 import os
@@ -220,8 +221,12 @@ class TabDispatcher:
         browser path via the identical BulkResult."""
         import json as _json
         from src.monitoring import redsky_channel as _rc
-        async with s.busy_lock:
-            if s.state != "ready":
+        # FX-1216-DECOUPLE: this read uses neither the tab nor the forwarder, so it
+        # neither waits for the Chrome heartbeat's busy_lock nor needs state=ready.
+        _pool_dec = getattr(self.session_pool, 'raw_decoupled', None)
+        _dec = bool(_pool_dec()) if callable(_pool_dec) else False
+        async with (contextlib.nullcontext() if _dec else s.busy_lock):
+            if s.state != "ready" and not _dec:
                 return BulkResult(s.id, s.proxy_ip, 0, 0,
                                   error=f"session_not_ready:{s.state}")
             s.in_flight = True
@@ -315,7 +320,7 @@ class TabDispatcher:
                 return res
             except asyncio.TimeoutError:
                 s.consecutive_errors += 1
-                if s.consecutive_errors >= CONSECUTIVE_ERROR_RECYCLE_THRESHOLD:
+                if s.consecutive_errors >= CONSECUTIVE_ERROR_RECYCLE_THRESHOLD and not _dec:
                     s.state = "crashed"
                     logger.warning(f"[DISPATCHER] {s.id} flagged crashed after "
                                    f"{s.consecutive_errors} consec errors (raw timeout)")
@@ -324,7 +329,7 @@ class TabDispatcher:
                                   error="raw_get_timeout")
             except Exception as e:
                 s.consecutive_errors += 1
-                if s.consecutive_errors >= CONSECUTIVE_ERROR_RECYCLE_THRESHOLD:
+                if s.consecutive_errors >= CONSECUTIVE_ERROR_RECYCLE_THRESHOLD and not _dec:
                     s.state = "crashed"
                 return BulkResult(s.id, s.proxy_ip, 0,
                                   int((time.time() - t0) * 1000),

@@ -225,6 +225,9 @@ def test_boot_check():
         log.write_text(healthy_log(e403=3), encoding="utf-8")
         res = BC.run_once(root, log, now, check_port=False)
         check("bc_stats_403_fail", ids(res)["first_stats"]["status"] == "FAIL")
+        _src = (ROOT / "tools" / "predrop" / "boot_check.py").read_text(encoding="utf-8")
+        check("bc_stats_zero_good_reads_is_blind", "blind = int(ok) == 0 and int(sweeps) >= 5" in _src
+              and "or int(e429) > 0 or blind" in _src)
         # 2 visible + 1 invisible (named by the banner) = 3 enabled -> OK, not a count failure
         log.write_text(healthy_log(gt_n=2, banner=True), encoding="utf-8")
         res = BC.run_once(root, log, now, check_port=False)

@@ -716,6 +716,21 @@ class MultiSessionPool:
 
     # ───────── worker-facing API ─────────
 
+    def raw_decoupled(self) -> bool:
+        """2026-12-16 FX-1216-DECOUPLE (RESILIENT_RAW_DECOUPLED=1, default 0).
+        True when stock reads need nothing from the pool Chromes: the apps_raw
+        channel is a plain urllib GET with fixed app headers, and
+        harvest_via_local_ip sends it direct from the home IP (no forwarder).
+        The sweep then must not stop because a scratch Chrome is refreshing or
+        crashed: with a single session every 30-min heartbeat blinded it 3-8 s
+        (36 of 36 on run_20261118_002152). Captcha / rate parks still apply."""
+        if os.environ.get("RESILIENT_RAW_DECOUPLED", "0").strip() != "1":
+            return False
+        if not getattr(self, "harvest_via_local_ip", False):
+            return False
+        from src.monitoring import redsky_channel as _rc
+        return _rc.is_raw()
+
     def pick_session(self) -> Optional[SessionEntry]:
         """Pick a random ready, non-busy session, biased away from souring
         subnets. None if no session is available (all parked / busy /
@@ -727,6 +742,12 @@ class MultiSessionPool:
         If excluding souring subnets would leave nothing, fall back to the
         full ready set — availability beats avoidance."""
         now = time.time()
+        if self.raw_decoupled():
+            # One home IP: a park on any session is a park of the IP, and one
+            # read at a time, so N sessions can never multiply the request rate.
+            if not self.usable_session_count(now) or any(s.in_flight for s in self.sessions):
+                return None
+            return self.sessions[0]
         ready = [s for s in self.sessions
                  if s.state == "ready"
                  and s.tab is not None
@@ -783,6 +804,11 @@ class MultiSessionPool:
         """2026-09-07: ready sessions that are NOT captcha-parked — the number
         the sweep-rate cap (RESILIENT_PER_IP_MAX_RPS) is multiplied by."""
         t = time.time() if now is None else now
+        if self.raw_decoupled():
+            # All sessions share the one home IP, so they count as ONE.
+            return int(bool(self.sessions) and all(
+                s.captcha_parked_until <= t and s.rate_parked_until <= t
+                for s in self.sessions))
         return sum(1 for s in self.sessions
                    if s.state == "ready" and s.cookies and s.visitor_id
                    and s.captcha_parked_until <= t

@@ -94,6 +94,12 @@ REM (RESILIENT_RAW_404_PARK_S base, x2 per repeat, cap x8, reset on a 200). The
 REM 404 ban measured on 168.158.143.27: still blocked 39 min after the burst at 1 read
 REM per 5 min -> base 900 s (15/30/60/120 min ladder); production never nears the limit.
 set RESILIENT_PER_IP_MAX_RPS=0.5
+REM 2026-12-16 FX-1216-DECOUPLE: with one home IP the raw stock read uses neither the
+REM pool Chrome nor a proxy, yet it stopped whenever that Chrome was refreshing (3-8 s
+REM every 30 min, 36 of 36 on 11-18) or crashed. =1 keeps reading; the 0.5/s cap and
+REM the captcha / 404 parks are unchanged. Only acts with RESILIENT_HARVEST_VIA_LOCAL_IP=1
+REM and RESILIENT_REDSKY_CHANNEL=apps_raw. Kill: set it to 0.
+set RESILIENT_RAW_DECOUPLED=1
 set RESILIENT_RAW_404_PARK_S=900
 REM 2026-09-09 THE DETECTION FIX. RESILIENT_REDSKY_CHANNEL=apps_raw reads the
 REM mobile-app RedSky aggregation (/v1/apps/tcin_product_list_v2) as RAW HTTP

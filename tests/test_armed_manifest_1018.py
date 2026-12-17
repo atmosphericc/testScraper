@@ -39,6 +39,7 @@ def check(name, cond, detail=""):
 
 # name -> pinned value. Names are the full variable names exactly as the bat spells them.
 MANIFEST_ARMED = {
+    "RESILIENT_RAW_DECOUPLED": "1",  # armed 2026-12-16 FX-1216-DECOUPLE (home-IP stock read independent of the pool Chrome)
     "TARGET_SIGINT_ATTRIB": "1",  # armed 2026-10-20 after an Opus pre-arming verifier
     "ENSURE_ARMED_ROWLOG": "1",  # armed 2026-10-20 after an Opus pre-arming verifier
     "ENSURE_ARMED_STATUS_FAILCLOSED": "1",  # armed 2026-10-20 after an Opus pre-arming verifier
