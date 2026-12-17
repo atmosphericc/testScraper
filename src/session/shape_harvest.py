@@ -185,6 +185,14 @@ def config(env: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
         # a Chrome relaunch flushes both tiers. Kill: TARGET_HARVEST_STALE_TIER_S=0.
         "stale_tier_s": _float_finite(e, "TARGET_HARVEST_STALE_TIER_S", 0.0, 0.0, 43200.0),
         "stale_tier_n": _int(e, "TARGET_HARVEST_STALE_TIER_N", 12, 1, 60),
+        # 2026-12-17 FX-1217-REFUND (default OFF = byte-identical bank). A main-tab shot the EDGE limiter
+        # refused (429 + tgt-cart-error-key ERR_A2C_TCIN_RATE_LIMITED + no x-ssx-hop, proven on THAT shot's
+        # own response) probably never reached Shape, so its banked set is handed back and kept as a last
+        # resort (after never-used fresh sets, before the stale tier). INFERRED, not proven, that the set
+        # was unspent. ts is never renewed; at most refund_max_uses sends per set; refund_n sets held.
+        "refund": str(e.get("TARGET_HARVEST_REFUND_LIMITED", "0")).strip() == "1",
+        "refund_max_uses": _int(e, "TARGET_HARVEST_REFUND_MAX_USES", 3, 1, 10),
+        "refund_n": _int(e, "TARGET_HARVEST_REFUND_N", 30, 1, 60),
         "interval_s": _float(e, "TARGET_HARVEST_INTERVAL_S", 40.0, 10.0, 600.0),
         # 2026-11-18 FX-1118-QUIET: restrict harvest to a daily ACTIVE window (local "HHMM-HHMM",
         # may wrap midnight) so it does NOT maintain a hot bank 24/7 -- the 24/7 PDP traffic is what
@@ -473,6 +481,22 @@ def merge_replay_headers(request_headers: Dict[str, str],
     return out
 
 
+def is_edge_limiter_refusal(status: Any, resp_headers: Any) -> bool:
+    """FX-1217-REFUND: True ONLY for status 429 + tgt-cart-error-key exactly ERR_A2C_TCIN_RATE_LIMITED
+    + NO x-ssx-hop, read from the CDP response headers (a dict with lowercase names; not subject to
+    CORS). An empty / missing / non-dict header set, FAST_SELLING / DCO keys, a combined key, 401, 424,
+    5xx or anything unknown is False (= the set counts as spent). Pure; never raises."""
+    try:
+        if status != 429 or not isinstance(resp_headers, dict) or not resp_headers:
+            return False
+        hdrs = {str(k).lower(): v for k, v in resp_headers.items()}
+        if "x-ssx-hop" in hdrs:
+            return False
+        return str(hdrs.get("tgt-cart-error-key") or "").strip().upper() == "ERR_A2C_TCIN_RATE_LIMITED"
+    except Exception:
+        return False
+
+
 # --------------------------------------------------------------------------- #
 # The bank
 # --------------------------------------------------------------------------- #
@@ -480,7 +504,8 @@ class ShapeBank:
     """LIFO bank of harvested header sets with TTL pruning."""
 
     def __init__(self, size: int = 3, ttl_s: float = 300.0,
-                 stale_tier_s: float = 0.0, stale_tier_n: int = 12):
+                 stale_tier_s: float = 0.0, stale_tier_n: int = 12,
+                 refund_max_uses: int = 0, refund_n: int = 30):
         self.size = max(1, int(size))
         self.ttl_s = float(ttl_s)
         self._items: Deque[Dict[str, Any]] = deque()
@@ -508,6 +533,123 @@ class ShapeBank:
         self.stale_tier_replayed = 0    # stale sets that rode a shot
         self.stale_tier_expired = 0     # stale sets dropped (age / capacity / flush)
         self.last_clear_stale = 0       # stale sets dropped by the most recent clear()
+        # 2026-12-17 FX-1217-REFUND (TARGET_HARVEST_REFUND_LIMITED; refund_max_uses 0 = OFF = every path
+        # below is byte-identical to the pre-12-17 bank). A set whose shot was refused by the EDGE
+        # limiter (never reached Shape) is handed back via refund() and kept as a last resort: after
+        # every never-used fresh set, before the stale tier. ts is never renewed.
+        try:
+            _mu = int(_finite_or(refund_max_uses, 0.0))
+        except (TypeError, ValueError, OverflowError):
+            _mu = 0
+        self.refund_max_uses = 0 if _mu <= 0 else max(1, min(10, _mu))
+        self.refund_on = self.refund_max_uses > 0
+        try:
+            _rn = int(_finite_or(refund_n, 30.0)) if refund_n is not None else 30
+        except (TypeError, ValueError, OverflowError):
+            _rn = 30
+        self.refund_n = max(1, min(60, _rn))
+        self._refunded: Deque[Dict[str, Any]] = deque()
+        self._gen = 0                   # bumped by clear(): a set popped before it is never refunded after
+        self.rf_banked = 0              # sets accepted back by refund()
+        self.rf_replayed = 0            # refunded sets that rode a shot again
+        self.rf_expired = 0             # refunded sets dropped (age / capacity / flush)
+
+    # -- refunded tier (FX-1217-REFUND) --------------------------------------------------------
+    def _to_stale_locked(self, it: Dict[str, Any], now: float) -> bool:
+        """Insert `it` into the stale tier keeping it age-ordered (ts preserved). Caller holds _lock."""
+        if self.stale_tier_s <= 0 or now - it["ts"] > self.stale_tier_s:
+            return False
+        it["tier"] = "stale"
+        lst = list(self._stale)
+        lst.append(it)
+        lst.sort(key=lambda i: i["ts"])
+        self._stale = deque(lst)
+        self._prune_stale_locked(now)
+        return any(i is it for i in self._stale)    # False when the prune just evicted this very set
+
+    def _age_refunded_locked(self, now: float) -> None:
+        """Refunded sets past the replay cap move to the stale tier (or are dropped). Caller holds _lock."""
+        cap = self.max_replay_age()
+        if not self.refund_on or cap <= 0 or not self._refunded:
+            return
+        keep = deque()
+        for it in self._refunded:
+            if now - it["ts"] <= cap:
+                keep.append(it)
+            elif not self._to_stale_locked(it, now):
+                self.rf_expired += 1
+        self._refunded = keep
+
+    def _pop_refunded(self, now: float, prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
+        """The freshest refunded set within the replay cap (prefer_no_a0 as the fresh tier), or None."""
+        with self._lock:
+            self._age_refunded_locked(now)
+            if not self._refunded:
+                return None
+            cands = sorted(self._refunded, key=lambda i: i["ts"], reverse=True)
+            entry = None
+            if prefer_no_a0:
+                entry = next((i for i in cands if not i["a0"]), None)
+            if entry is None:
+                entry = cands[0]
+            self._refunded.remove(entry)
+            return entry
+
+    def _pop_young_stale(self, now: float, prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
+        """FX-1217-REFUND: a NEVER-USED stale-tier set still inside the replay cap (a capacity-demoted
+        set is as good as a fresh one) -- ahead of any refunded set. None while the tier is off."""
+        if self.stale_tier_s <= 0:
+            return None
+        with self._lock:
+            self._prune_stale_locked(now)
+            cap = self.max_replay_age()
+            grp = [k for k in range(len(self._stale) - 1, -1, -1)
+                   if not self._stale[k].get("refunded") and (cap <= 0 or now - self._stale[k]["ts"] <= cap)]
+            if not grp:
+                return None
+            idx = next((k for k in grp if not self._stale[k]["a0"]), grp[0]) if prefer_no_a0 else grp[0]
+            entry = self._stale[idx]
+            del self._stale[idx]
+            entry["tier"] = "stale"
+            self.stale_tier_replayed += 1
+            return entry
+
+    def refund(self, entry: Optional[Dict[str, Any]], now: Optional[float] = None) -> str:
+        """Hand a popped set back after its shot was PROVEN refused by the edge limiter. Returns
+        'refund' | 'stale' (kept) or 'off' | 'spent' | 'gen' | 'uses' | 'aged' (dropped). The set must
+        have been popped by pop_fresh() since the last clear() and not already returned (one refund
+        per pop). ts is preserved; uses already counts the send that was just refused."""
+        if not self.refund_on or not isinstance(entry, dict):
+            return "off"
+        now = time.time() if now is None else now
+        with self._lock:
+            if not entry.get("out"):
+                return "spent"
+            entry["out"] = False
+            if entry.get("gen") != self._gen:
+                self.rf_expired += 1
+                return "gen"
+            if int(entry.get("uses", 0)) >= self.refund_max_uses:
+                self.rf_expired += 1
+                return "uses"
+            age = now - entry["ts"]
+            cap = self.max_replay_age()
+            entry["refunded"] = True
+            if cap <= 0 or age <= cap:
+                entry["tier"] = "refund"
+                self._refunded.append(entry)
+                while len(self._refunded) > self.refund_n:
+                    self._refunded.remove(min(self._refunded, key=lambda i: i["ts"]))
+                    self.rf_expired += 1
+                if not any(i is entry for i in self._refunded):
+                    return "aged"           # capacity just evicted this very set (it was the oldest)
+                self.rf_banked += 1
+                return "refund"
+            if self._to_stale_locked(entry, now):
+                self.rf_banked += 1
+                return "stale"
+            self.rf_expired += 1
+            return "aged"
 
     # -- stale tier (FX-1120-STALE) ------------------------------------------------------------
     def _demote(self, entries, now: float) -> None:
@@ -534,6 +676,11 @@ class ShapeBank:
         before = len(self._stale)
         self._stale = deque(i for i in self._stale if now - i["ts"] <= self.stale_tier_s)
         while len(self._stale) > self.stale_tier_n:
+            if self.refund_on:              # FX-1217-REFUND: a refunded set goes before any never-used one
+                _ri = next((k for k, i in enumerate(self._stale) if i.get("refunded")), None)
+                if _ri is not None:
+                    del self._stale[_ri]
+                    continue
             self._stale.popleft()           # drop the OLDEST when over capacity
         dropped = before - len(self._stale)
         self.stale_tier_expired += dropped
@@ -549,7 +696,18 @@ class ShapeBank:
             if not self._stale:
                 return None
             entry = None
-            if prefer_no_a0:
+            if self.refund_on:
+                # FX-1217-REFUND: never-used sets before refunded ones; freshest first inside each group
+                for _want_rf in (False, True):
+                    _grp = [k for k in range(len(self._stale) - 1, -1, -1)
+                            if bool(self._stale[k].get("refunded")) == _want_rf]
+                    if not _grp:
+                        continue
+                    idx = next((k for k in _grp if not self._stale[k]["a0"]), _grp[0]) if prefer_no_a0 else _grp[0]
+                    entry = self._stale[idx]
+                    del self._stale[idx]
+                    break
+            elif prefer_no_a0:
                 for idx in range(len(self._stale) - 1, -1, -1):
                     if not self._stale[idx]["a0"]:
                         entry = self._stale[idx]
@@ -566,6 +724,8 @@ class ShapeBank:
         if self.stale_tier_s <= 0:
             return 0
         with self._lock:
+            if self.refund_on:
+                self._age_refunded_locked(now)      # FX-1217-REFUND: aged refunded sets land here first
             self._prune_stale_locked(now)
             return len(self._stale)
 
@@ -581,6 +741,8 @@ class ShapeBank:
             dropped = before - len(self._items)
             self.expired += dropped
             self._demote(gone, now)
+            if self.refund_on:
+                self._age_refunded_locked(now)      # FX-1217-REFUND
             return dropped
 
     def push(self, headers: Dict[str, str], meta: Optional[Dict[str, Any]] = None,
@@ -616,10 +778,28 @@ class ShapeBank:
 
     def pop_fresh(self, now: Optional[float] = None,
                   prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
+        if not self.refund_on:
+            return self._pop_fresh(now, prefer_no_a0)
+        with self._lock:                    # pop + use count + generation stamp are one step
+            entry = self._pop_fresh(now, prefer_no_a0)
+            if entry is not None:
+                if entry.get("refunded"):
+                    self.rf_replayed += 1
+                entry["uses"] = int(entry.get("uses", 0)) + 1
+                entry["out"] = True
+                entry["gen"] = self._gen
+            return entry
+
+    def _pop_fresh(self, now: Optional[float] = None,
+                   prefer_no_a0: bool = False) -> Optional[Dict[str, Any]]:
         now = time.time() if now is None else now
         with self._lock:
             self.prune(now)
             if not self._items:
+                if self.refund_on:          # FX-1217-REFUND: young never-used stale, then refunded, then stale
+                    got = self._pop_young_stale(now, prefer_no_a0) or self._pop_refunded(now, prefer_no_a0)
+                    if got is not None:
+                        return got
                 return self._pop_stale(now, prefer_no_a0)     # FX-1120-STALE: None while the tier is off
             _max_age = self.max_replay_age()
             if prefer_no_a0:
@@ -642,7 +822,10 @@ class ShapeBank:
                 gone = list(self._items)
                 self._items.clear()
                 self._demote(gone, now)  # FX-1120-STALE: past the cap but maybe still usable
-                got = self._pop_stale(now, prefer_no_a0)
+                got = (self._pop_young_stale(now, prefer_no_a0) or self._pop_refunded(now, prefer_no_a0)
+                       if self.refund_on else None)
+                if got is None:
+                    got = self._pop_stale(now, prefer_no_a0)
                 if got is None:
                     self.stale += n      # discarded (nothing usable came back): counted as stale, not expired
                 return got
@@ -667,6 +850,10 @@ class ShapeBank:
                 self._stale.clear()
                 self.stale_tier_expired += ns
             self.last_clear_stale = ns
+            if self.refund_on:              # FX-1217-REFUND: same Chrome, same rule; in-flight sets die too
+                self.rf_expired += len(self._refunded)
+                self._refunded.clear()
+                self._gen += 1
             return n
 
     def refill_wanted(self, now: Optional[float] = None) -> bool:
@@ -704,6 +891,9 @@ class ShapeBank:
             # FX-1120-STALE: appended ONLY while the tier is on (the pre-11-20 line is byte-identical
             # otherwise; the event-store BANK_TAIL regex reads the counters before this suffix).
             s += f" stale_tier={self.stale_count(now)}/{self.stale_tier_n} st_replayed={self.stale_tier_replayed}"
+        if self.refund_on:
+            # FX-1217-REFUND: appended ONLY while the flag is on (after any stale_tier suffix)
+            s += f" refund_tier={len(self._refunded)}/{self.refund_n} rf_banked={self.rf_banked} rf_replayed={self.rf_replayed}"
         return s
 
 

@@ -1124,6 +1124,13 @@ REM KILL (=0) if it matches page_signed or draws any 403 / 431 / 503 / PX escala
 REM Kill: TARGET_HARVEST_STALE_TIER_S=0 (exact prior bank).
 set TARGET_HARVEST_STALE_TIER_S=14400
 set TARGET_HARVEST_STALE_TIER_N=60
+REM 2026-12-17 FX-1217-REFUND: a banked set whose shot the EDGE limiter refused (429
+REM ERR_A2C_TCIN_RATE_LIMITED, no x-ssx-hop on that shot's own response) is kept and sent
+REM again only when no never-used set under the replay cap is left; max 3 sends per set.
+REM Why: 2,387 of 2,603 banked sets since 09-01 went to limiter refusals. That such a set
+REM is unspent is INFERRED. Needs TARGET_ATC_RESPONSE_HEADER_CAPTURE=1. grep "REFUND on
+REM main shot" / "tier=refund"; readout q.py cred_refund. Kill: set it to 0.
+set TARGET_HARVEST_REFUND_LIMITED=1
 set TARGET_HARVEST_PREFER_SHIPPING=1
 set TARGET_ATC_BYTEMATCH=1
 REM ===========================================================================

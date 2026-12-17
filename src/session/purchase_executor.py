@@ -2053,8 +2053,19 @@ class PurchaseExecutor:
         self._harvest_cfg: Dict[str, Any] = _shape_harvest.config()
         self._shape_bank = _shape_harvest.ShapeBank(self._harvest_cfg['bank'], self._harvest_cfg['ttl_s'],
                                                     stale_tier_s=self._harvest_cfg.get('stale_tier_s', 0.0),
-                                                    stale_tier_n=self._harvest_cfg.get('stale_tier_n', 12))
+                                                    stale_tier_n=self._harvest_cfg.get('stale_tier_n', 12),
+                                                    refund_max_uses=(self._harvest_cfg.get('refund_max_uses', 3)
+                                                                     if self._harvest_cfg.get('refund') else 0),
+                                                    refund_n=self._harvest_cfg.get('refund_n', 30))
         self._harvest_replay_on: bool = bool(self._harvest_cfg['enabled'] and self._harvest_cfg['replay'])
+        # FX-1217-REFUND: shot_key -> {'entry', 'ts', 'url'} for each main-tab replayed ATC in flight
+        self._refund_on: bool = bool(self._shape_bank.refund_on and self._harvest_replay_on)
+        self._refund_pending: Dict[str, Dict[str, Any]] = {}
+        if self._refund_on and os.environ.get('TARGET_ATC_RESPONSE_HEADER_CAPTURE', '1') == '0':
+            _rmsg = ("[HARVEST] TARGET_HARVEST_REFUND_LIMITED=1 is INERT: TARGET_ATC_RESPONSE_HEADER_CAPTURE=0 "
+                     "means no ATC response is ever seen, so no set can be refunded")
+            print(_rmsg)
+            self.logger.info(_rmsg)
         self._harvest_tab = None
         self._harvest_browser_ref = None
         self._harvest_task = None
@@ -3104,6 +3115,9 @@ class PurchaseExecutor:
                 # Kill-switch (exact pre-07-23 drop-without-continue behavior):
                 # set TARGET_CDP_DEDUP_CONTINUE=0
                 self._cdp_dedup_hits = getattr(self, '_cdp_dedup_hits', 0) + 1
+                if not is_response and getattr(self, '_refund_on', False):
+                    # FX-1217-REFUND: a request id seen before is a NEW request that carries no recorded set
+                    self._refund_pending.pop(f"{label}:{id(tab)}:{req_id}", None)
                 if self._cdp_dedup_hits <= 5 or self._cdp_dedup_hits % 50 == 0:
                     print(f"[INTERCEPTOR:{label}] dedup hit #{self._cdp_dedup_hits} "
                           f"(req_id={req_id}{':resp' if is_response else ':req'}) — "
@@ -3281,6 +3295,10 @@ class PurchaseExecutor:
                             self.logger.info(_atc_hdrs_msg)
                         except Exception:
                             pass
+                    if (getattr(self, '_refund_on', False) and label == 'main' and method == 'POST'
+                            and 'web_checkouts/v1/cart_items' in url):
+                        # FX-1217-REFUND: after the continue (no delay for the shot); never raises
+                        self._harvest_refund_on_response(f"{label}:{id(tab)}:{req_id}", url, status, resp_headers)
                     return
 
                 if 'carts.target.com' in url or 'cart_items' in url:
@@ -3295,7 +3313,13 @@ class PurchaseExecutor:
                             and headers   # 2026-09-09 audit #9: never override an empty header set
                             and getattr(self, '_harvest_cfg', {}).get('enabled')):
                         try:
-                            _override_headers = self._harvest_replay_headers_for(label, headers)
+                            if getattr(self, '_refund_on', False):
+                                # FX-1217-REFUND: this request's own key (tab + CDP request id) ties its
+                                # RESPONSE stage back to the exact set it carried
+                                _override_headers = self._harvest_replay_headers_for(
+                                    label, headers, shot_key=f"{label}:{id(tab)}:{req_id}", shot_url=url)
+                            else:
+                                _override_headers = self._harvest_replay_headers_for(label, headers)
                         except Exception as _hr_err:
                             _override_headers = None
                             print(f"[INTERCEPTOR:{label}] harvest replay lookup failed (non-fatal): {_hr_err}")
@@ -3480,6 +3504,8 @@ class PurchaseExecutor:
                         await tab.send(cdp.fetch.continue_request(
                             request_id=event.request_id, headers=_override_headers))
                     except Exception as _ov_err:
+                        if getattr(self, '_refund_on', False):
+                            self._refund_pending.pop(f"{label}:{id(tab)}:{req_id}", None)   # set not proven sent
                         print(f"[INTERCEPTOR:{label}] header-override continue FAILED ({_ov_err}) — continuing unchanged")
                         await tab.send(cdp.fetch.continue_request(request_id=event.request_id))
                 else:
@@ -4356,13 +4382,41 @@ class PurchaseExecutor:
         except Exception:
             pass
 
-    def _harvest_replay_headers_for(self, label: str, req_headers: Dict[str, str]):
+    def _harvest_refund_on_response(self, shot_key: str, url: str, status, resp_headers) -> None:
+        """FX-1217-REFUND: the RESPONSE stage of a main-tab cart_items POST. Pops the set recorded for
+        THIS request's own key (once: a second response for the same key finds nothing) and hands it back
+        to the bank only when this response is proven an edge-limiter refusal (is_edge_limiter_refusal).
+        Anything else leaves the set spent. Dict / lock work only, no await; never raises."""
+        try:
+            rec = self._refund_pending.pop(shot_key, None)
+            if rec is None or time.time() - rec['ts'] > 60.0 or rec['url'] != url:
+                return
+            if not _shape_harvest.is_edge_limiter_refusal(status, resp_headers):
+                return
+            entry = rec['entry']
+            verdict = self._shape_bank.refund(entry)
+            if verdict in ('refund', 'stale'):
+                self._harvest_log(f"REFUND on main shot: edge limiter refused it (429 ERR_A2C_TCIN_RATE_LIMITED, "
+                                  f"no x-ssx-hop) — banked set age={time.time() - entry['ts']:.0f}s "
+                                  f"uses={entry.get('uses', '?')} src_tcin={entry['meta'].get('tcin', '?')} "
+                                  f"kept in {verdict} tier | {self._shape_bank.summary()}")
+        except Exception:
+            pass
+
+    def _harvest_replay_headers_for(self, label: str, req_headers: Dict[str, str],
+                                    shot_key: Optional[str] = None, shot_url: str = ''):
         """Header override for a paused cart_items POST, or None (= continue
         unchanged). main tab: every shot while replay is on and a fresh banked
         set exists. warmup tab: ONLY while the boot self-test has armed it, so a
-        routine heartbeat never burns a banked set."""
+        routine heartbeat never burns a banked set. shot_key (FX-1217-REFUND, main
+        tab only) names this request so its response can refund the set it carried."""
         if not self._harvest_cfg.get('enabled'):
             return None
+        if shot_key is not None:
+            # a reused CDP request id must never inherit an older request's set
+            self._refund_pending.pop(shot_key, None)
+            if label != 'main':
+                shot_key = None
         if label == 'main':
             self._harvest_win['shots'] += 1
         if not self._harvest_replay_on:
@@ -4406,6 +4460,12 @@ class PurchaseExecutor:
         # (` tier=stale` right before the bank summary) so the event store files the shot as
         # cred_source=banked_stale and the readout can split it from fresh banked_replay.
         _stale_tier = (entry.get('tier') == 'stale')
+        _refund_tier = (entry.get('tier') == 'refund')      # FX-1217-REFUND
+        if shot_key is not None and label == 'main':
+            _now = time.time()
+            if len(self._refund_pending) > 64:
+                self._refund_pending = {k: v for k, v in self._refund_pending.items() if _now - v['ts'] <= 60.0}
+            self._refund_pending[shot_key] = {'entry': entry, 'ts': _now, 'url': shot_url}
         if label == 'main':
             self._harvest_win['replayed'] += 1
             if entry['a0']:
@@ -4421,6 +4481,9 @@ class PurchaseExecutor:
                           f"a0={'yes' if entry['a0'] else 'no'} src_tcin={entry['meta'].get('tcin', '?')} "
                           f"hdr_bytes={_hb['total']} (cookie={_hb['cookie']} shape={_hb['shape']} a0={_hb['a0']})"
                           + (" tier=stale" if _stale_tier else "")
+                          + (f" tier=refund uses={entry.get('uses', 1)}" if _refund_tier else "")
+                          + (f" refunded=1 uses={entry.get('uses', 1)}"
+                             if (_stale_tier and entry.get('refunded')) else "")
                           + f" | {self._shape_bank.summary()}")
         return [cdp.fetch.HeaderEntry(name=k, value=v) for k, v in merged]
 

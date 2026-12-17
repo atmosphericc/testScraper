@@ -394,10 +394,12 @@ HV_PRESHOT = re.compile(r'\[HARVEST/(?P<acct>[\w-]+)\] pre-shot (?=bank=)')
 HV_KV = re.compile(r'\b([a-z][a-z_0-9]*)=(yes|no|-?\d+)(?![\w-])')
 HV_REPLAY_ON = re.compile(r'\breplay=(on|off)\b', re.I)
 HV_REPLAY_DET = re.compile(r' tokens=(?P<tok>\d+) a0=(?P<a0>yes|no)(?: src_tcin=\S+)? hdr_bytes=(?P<hb>\d+) '
-                           r'\(cookie=(?P<ck>\d+) shape=\d+ a0=(?P<a0b>\d+)\)(?: tier=(?P<tier>stale|fresh))?')
+                           r'\(cookie=(?P<ck>\d+) shape=\d+ a0=(?P<a0b>\d+)\)(?: tier=(?P<tier>stale|fresh|refund))?')
 # v9 (2026-11-20, FX-1120-STALE): a REPLAY line carrying ` tier=stale` (the set came from the bank's stale
 # tier because the fresh tier was empty) files the shot as cred_source 'banked_stale' (cred_detail 'replay'),
 # so cred_wall2 reads aged-set Shape acceptance against page_signed -- the shots it replaces.
+# 2026-12-17 FX-1217-REFUND: ` tier=refund uses=N` -> cred_source 'banked_refund' (additive: no parser-version bump,
+# no old line changes meaning; a refunded stale set logs ` tier=stale refunded=1 uses=N` and stays banked_stale).
 # v6 (2026-10-15, INS-LAG-1015): session_manager.py set_purchase_in_progress() -- logger form only
 LOCK_RE = re.compile(r'\[PURCHASE_LOCK\] Purchase (?:(?P<st>started - validation paused)'
                      r'|(?P<cp>complete - validation resumed))')
@@ -1005,7 +1007,9 @@ class RunParser:
                 ex.update(tokens=int(d.group('tok')), a0=_bool(d.group('a0')), hdr_bytes=int(d.group('hb')),
                           cookie_bytes=int(d.group('ck')), a0_len=int(d.group('a0b')))
                 if d.group('tier') == 'stale':
-                    src = 'banked_stale'                     # v9 FX-1120-STALE
+                    src = 'banked_stale'                     # v9 FX-1120-STALE (also a refunded stale set)
+                elif d.group('tier') == 'refund':
+                    src = 'banked_refund'                    # FX-1217-REFUND: a refunded set inside the replay cap
         self._add('cred', acct=m.group('acct'), src=src, det=det, age=_int(m.group('age')), **ex)
         return True
 
